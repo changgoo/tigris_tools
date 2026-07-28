@@ -36,12 +36,15 @@ python -m pip install -e ".[figure]"
   simulation can restart from it without any code changes. See
   [`docs/refine_restart.md`](docs/refine_restart.md) for the full
   description.
-- **restart_slices** — reconstruct central slice caches
-  directly from restart output for `TIGRESS-CR` summary plots. See
+- **restart repair** — recover malformed checkpoints written after loading
+  output from an earlier `refine-restart` version, either individually or for
+  a complete run directory.
+- **restart_slices** — reconstruct central slices, projections, summary
+  figures, and movies directly from restart output. See
   [`docs/restart_slices.md`](docs/restart_slices.md) for the compatibility
-  contract and implementation status.
+  contract and detailed workflows.
 
-Current implemented scope:
+Current `refine-restart` scope:
 
 - `--refine 2`
 - same meshblock size, or a target meshblock size that divides each refined
@@ -78,13 +81,15 @@ multiple input parents.
 
 ## Usage
 
-Dry-run a conversion and print restart metadata:
+### Restart refinement
+
+Always inspect a conversion before writing it:
 
 ```sh
 refine-restart INPUT.rst OUT.rst --refine 2 --dry-run -v
 ```
 
-Refine by 2 while keeping the original meshblock size. For example, a
+Then refine by 2 while keeping the original meshblock size. For example, a
 `64 x 64 x 512` mesh with `32^3` meshblocks becomes
 `128 x 128 x 1024` with `32^3` meshblocks:
 
@@ -92,40 +97,104 @@ Refine by 2 while keeping the original meshblock size. For example, a
 refine-restart INPUT.rst OUT.rst --refine 2 -v
 ```
 
-Refine by 2 but write larger meshblocks. For example, `32^3` input blocks
-refined by 2 can be emitted as `64^3` output blocks, preserving the original
-number of blocks/ranks:
+To write larger meshblocks, pass their dimensions explicitly. For example,
+`32^3` input blocks refined by 2 can be emitted as `64^3` output blocks,
+preserving the original number of blocks/ranks:
 
 ```sh
 refine-restart INPUT.rst OUT.rst --refine 2 --block-size 64,64,64 -v
 ```
 
-Equivalent module invocation:
+The equivalent module invocation is:
 
 ```sh
 python -m tigris_tools.refine_restart INPUT.rst OUT.rst --refine 2
 ```
 
-Repair a restart affected by rank-dependent writer offsets, using its
-same-cycle particle dump as an independent block-boundary check:
+To write a quick slice comparison figure while converting:
+
+```sh
+refine-restart INPUT.rst OUT.rst --refine 2 \
+  --figure compare.png --figure-slice x3:mid
+```
+
+The same figure can be generated from an existing coarse/refined pair without
+writing a checkpoint:
+
+```sh
+refine-restart INPUT.rst REFINED.rst --figure-only \
+  --figure compare.png --figure-slice x3:mid
+```
+
+See [`docs/refine_restart.md`](docs/refine_restart.md) for the supported
+restart layout, refinement behavior, and validation details.
+
+#### Repair checkpoints affected by an earlier version
+
+An earlier `refine-restart` version could leave textual and binary PRNG
+metadata out of sync. After TIGRESS++ loaded such a refined checkpoint, a
+later native checkpoint write could use rank-dependent header offsets and
+produce a malformed restart. Current `refine-restart` output prevents this
+failure mode, but already affected files must be repaired before they are
+refined or used to restart a simulation.
+
+For one affected checkpoint, use its same-cycle particle dump as an
+independent block-boundary check. Run the recovery validation first, then
+write a new file:
 
 ```sh
 repair-restart INPUT.rst SAME_CYCLE.parbin OUTPUT.repaired.rst --dry-run
 repair-restart INPUT.rst SAME_CYCLE.parbin OUTPUT.repaired.rst -v
 ```
 
-The repair command never overwrites an existing file. See
+`repair-restart` never modifies the input or overwrites an existing output.
+
+To repair every numbered restart in a run directory, first create and fully
+validate all repaired candidates without changing the originals:
+
+```sh
+run=/path/to/run
+repair-restarts-all "$run" --prefix TIGRESS
+```
+
+Review `$run/restart_repair_manifest.json`, then replace the canonical files
+only after every candidate has validated:
+
+```sh
+repair-restarts-all "$run" --prefix TIGRESS --replace
+```
+
+During replacement, each original is retained as `*.corrupt.rst` and its
+validated repaired copy takes the original `*.rst` name. Add `--include-final`
+to process `TIGRESS.final.rst` as well. The batch command automatically matches
+same-cycle particle sidecars when available; sidecar-free recovery is more
+restrictive and uses the embedded particle records.
+
+Before production use, validate a repaired checkpoint with the native
+executable and perform a short restart smoke test. See
 [`docs/restart_slices.md`](docs/restart_slices.md#repairing-affected-checkpoints)
 for the recovery assumptions and native validation procedure.
 
+### Slice, projection, and movie tools
+
+Install the optional NetCDF and plotting dependencies before using these
+commands:
+
+```sh
+python -m pip install -e ".[slices]"
+```
+
+#### Central slices
+
 Create the central `y=0` and `z=0` NetCDF caches and a raw-array validation
-plot from a normal restart:
+plot from one normal restart:
 
 ```sh
 tigris-slices TIGRESS.00040.rst --savdir /path/to/analysis
 ```
 
-For one of the historical rank-shifted files, provide its same-cycle parbin:
+For a historical rank-shifted file that has not yet been repaired, provide
+its same-cycle particle dump:
 
 ```sh
 tigris-slices TIGRESS.00039.rst \
@@ -133,25 +202,22 @@ tigris-slices TIGRESS.00039.rst \
   --savdir /path/to/analysis
 ```
 
-Install the optional NetCDF and plotting dependencies with
-`python -m pip install -e '.[slices]'`.
-
 Generate or resume slices for every numbered restart in one run directory:
 
 ```sh
-run=/nobackup/ckim14/tigress_classic/crmhd_duale-8pc-R16_tall-rst
+run=/path/to/run
 tigris-slices-all "$run" --prefix TIGRESS --savdir "$run" --dry-run
 tigris-slices-all "$run" --prefix TIGRESS --savdir "$run"
 ```
 
-The batch command matches malformed restarts to parbin sidecars using cycle,
+The batch command matches malformed restarts to particle sidecars using cycle,
 time, and mesh metadata. It ignores noncanonical names such as
 `TIGRESS.00039.repaired.rst`, runs sequentially, skips both caches when they
 are newer than the restart, and continues past individual failures. Use
 `--start`, `--stop`, `--fail-fast`, or `--plot-validation` when needed.
 
-Render the eight-panel `plot_slices_cr` summary directly from the cached
-NetCDF slices, without importing pyathena or TIGRESS-CR:
+Render the eight-panel `plot_slices_cr` summary directly from cached NetCDF
+slices, without importing pyathena or TIGRESS-CR:
 
 ```sh
 tigris-plot-slices-all "$run" --prefix TIGRESS --savdir "$run"
@@ -160,6 +226,8 @@ tigris-plot-slices-all "$run" --prefix TIGRESS --savdir "$run"
 Figures are written to `$run/cr_slices/<run-name>_NNNN.png`. The command skips
 fresh figures, continues past missing cache pairs, and accepts `--start`,
 `--stop`, `--figdir`, and `--overwrite`.
+
+#### Combined slices, projections, and figures
 
 Generate both central-slice caches, both projection caches, the eight-panel
 slice summary, and the default 13-panel snapshot in one restart read:
@@ -184,8 +252,8 @@ writing and plotting remain rank-zero-only:
 mpiexec -n 8 tigris-products-all "$run" --prefix TIGRESS --savdir "$run"
 ```
 
-The combined resumable eight-rank job replaces separate slice and projection
-submissions:
+The combined resumable eight-rank NAS job replaces separate slice and
+projection submissions:
 
 ```sh
 qsub /home1/ckim14/tigris_tools/pbs/generate_all_restart_projections.pbs
@@ -194,6 +262,8 @@ qsub /home1/ckim14/tigris_tools/pbs/generate_all_restart_projections.pbs
 It writes slice figures under `$run/cr_slices/` and snapshot figures under
 `$run/snapshot/`. The older `generate_all_restart_slices.pbs` remains available
 when only serial slice products are wanted.
+
+#### Movies
 
 Create both MP4 movies with the original TIGRESS-CR names and 15 fps defaults:
 
@@ -206,18 +276,8 @@ This uses `ffmpeg` to write `$run/movies/<run-name>_cr_slices.mp4` and
 `--kind snapshot` to create only one movie, and `--dry-run` to inspect the
 commands first.
 
-Write a quick slice comparison figure while converting:
-
-```sh
-refine-restart INPUT.rst OUT.rst --refine 2 --figure compare.png --figure-slice x3:mid
-```
-
-Generate the same figure from an existing coarse/refined restart pair without
-writing a new checkpoint:
-
-```sh
-refine-restart INPUT.rst REFINED.rst --figure-only --figure compare.png --figure-slice x3:mid
-```
+See [`docs/restart_slices.md`](docs/restart_slices.md) for cache formats,
+reconstruction assumptions, and detailed command behavior.
 
 ## Development
 
