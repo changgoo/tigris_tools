@@ -43,6 +43,9 @@ python -m pip install -e ".[figure]"
   figures, and movies directly from restart output. See
   [`docs/restart_slices.md`](docs/restart_slices.md) for the compatibility
   contract and detailed workflows.
+- **timing_analysis** — rank loop phases and detailed tasks from TIGRESS++ timing outputs, including
+  CPU-cost trends and MPI imbalance diagnostics. See
+  [`docs/timing_analysis.md`](docs/timing_analysis.md).
 
 Current `refine-restart` scope:
 
@@ -80,6 +83,17 @@ multiple input parents.
   smoke test before using a converted checkpoint for production.
 
 ## Usage
+
+### Timing analysis
+
+Analyze a run's `*.loop_time.txt` and `*.task_time.txt` files and identify its bottlenecks:
+
+```sh
+tigris-timing /path/to/run
+```
+
+This writes a Markdown report, CSV tables, and overview/task-breakdown figures under
+`/path/to/run/timing_analysis/`.
 
 ### Restart refinement
 
