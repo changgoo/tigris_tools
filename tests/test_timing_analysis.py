@@ -6,12 +6,14 @@ import pytest
 from tigris_tools.timing_analysis import (
     TimingFormatError,
     discover_timing_files,
+    discover_zone_metadata,
     infer_cycles_per_sample,
     load_loop_time,
     load_task_time,
     main,
     summarize_loop,
     summarize_tasks,
+    zone_throughput,
 )
 
 LOOP_TEXT = """\
@@ -44,6 +46,9 @@ def write_pair(tmp_path: Path, prefix: str = "run") -> tuple[Path, Path]:
     task = tmp_path / f"{prefix}.task_time.txt"
     loop.write_text(LOOP_TEXT)
     task.write_text(TASK_TEXT)
+    (tmp_path / "athinput.runtime").write_text(
+        "<mesh>\nnx1=4\nnx2=5\nnx3=6\n<meshblock>\nnx1=2\nnx2=2\nnx3=2\n"
+    )
     return loop, task
 
 
@@ -98,9 +103,12 @@ def test_cli_writes_report_and_csv_without_matplotlib(tmp_path, capsys):
     report = (output / "timing_report.md").read_text()
     assert "RayT is the overall bottleneck" in report
     assert "Feedback` is a nested timer" in report
+    assert "Whole-loop throughput:" in report
+    assert "120 zones" in report
     assert (output / "loop_summary.csv").is_file()
     assert (output / "task_summary.csv").is_file()
-    assert "Wrote timing analysis" in capsys.readouterr().out
+    assert (output / "throughput.csv").is_file()
+    assert "zone-cycles/CPU-s/rank" in capsys.readouterr().out
 
 
 def test_task_parser_fills_missing_task_with_nan(tmp_path):
@@ -112,3 +120,28 @@ def test_task_parser_fills_missing_task_with_nan(tmp_path):
     timing = load_task_time(task)["A"]
     assert np.isnan(timing.tasks["One"][1])
     assert np.isnan(timing.tasks["Two"][0])
+
+
+def test_zone_metadata_prefers_runtime_mesh_and_throughput_handles_zero(tmp_path):
+    write_pair(tmp_path)
+    (tmp_path / "athinput.base").write_text(
+        "<mesh>\nnx1=100\nnx2=100\nnx3=100\n<meshblock>\nnx1=10\n"
+    )
+
+    metadata = discover_zone_metadata(tmp_path)
+    assert metadata is not None
+    assert metadata.shape == (4, 5, 6)
+    assert metadata.zones == 120
+    assert metadata.source.endswith("athinput.runtime")
+
+    values = zone_throughput(np.asarray([10.0, 0.0, np.nan]), metadata.zones)
+    assert values[0] == 12
+    assert np.isnan(values[1:]).all()
+
+
+def test_zone_metadata_accepts_explicit_zone_override(tmp_path):
+    metadata = discover_zone_metadata(tmp_path, zones=99)
+    assert metadata is not None
+    assert metadata.zones == 99
+    assert metadata.shape is None
+    assert metadata.source == "--zones"

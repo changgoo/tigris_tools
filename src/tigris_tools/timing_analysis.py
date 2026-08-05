@@ -68,6 +68,15 @@ class TaskStats:
     median_share: float
 
 
+@dataclass(frozen=True)
+class ZoneMetadata:
+    """Global mesh size used to normalize per-rank CPU efficiency."""
+
+    zones: int
+    shape: Optional[tuple[int, int, int]]
+    source: str
+
+
 def _prefix(path: Path, suffix: str) -> str:
     return path.name[: -len(suffix)]
 
@@ -99,6 +108,83 @@ def discover_timing_files(run_dir: Path, prefix: Optional[str] = None) -> Timing
         raise ValueError(f"Multiple timing prefixes found ({choices}); select one with --prefix")
     selected = matches[0]
     return TimingPaths(selected, loops[selected], tasks[selected])
+
+
+def _mesh_shape_from_text(text: str) -> Optional[tuple[int, int, int]]:
+    section: Optional[str] = None
+    mesh: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if line.startswith("<") and ">" in line:
+            section = line[1 : line.index(">")].strip()
+            continue
+        if section != "mesh" or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key in {"nx1", "nx2", "nx3"}:
+            try:
+                mesh[key] = int(value)
+            except ValueError:
+                return None
+    if set(mesh) != {"nx1", "nx2", "nx3"} or any(value <= 0 for value in mesh.values()):
+        return None
+    return mesh["nx1"], mesh["nx2"], mesh["nx3"]
+
+
+def _mesh_shape_from_restart(path: Path) -> Optional[tuple[int, int, int]]:
+    with path.open("rb") as stream:
+        header = stream.read(64 * 1024)
+    marker = b"<par_end>"
+    end = header.find(marker)
+    if end < 0:
+        return None
+    try:
+        text = header[: end + len(marker)].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return _mesh_shape_from_text(text)
+
+
+def discover_zone_metadata(
+    run_dir: Path,
+    mesh: Optional[tuple[int, int, int]] = None,
+    zones: Optional[int] = None,
+) -> Optional[ZoneMetadata]:
+    """Discover the global zone count from overrides, Athena inputs, or a restart."""
+    if mesh is not None:
+        return ZoneMetadata(int(np.prod(mesh)), mesh, "--mesh")
+    if zones is not None:
+        return ZoneMetadata(zones, None, "--zones")
+
+    run_dir = run_dir.expanduser().resolve()
+    runtime = run_dir / "athinput.runtime"
+    inputs = ([runtime] if runtime.is_file() else []) + [
+        path for path in sorted(run_dir.glob("athinput*")) if path != runtime and path.is_file()
+    ]
+    for path in inputs:
+        try:
+            shape = _mesh_shape_from_text(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if shape is not None:
+            return ZoneMetadata(int(np.prod(shape)), shape, str(path))
+
+    for path in sorted(run_dir.glob("*.rst")):
+        try:
+            shape = _mesh_shape_from_restart(path)
+        except OSError:
+            continue
+        if shape is not None:
+            return ZoneMetadata(int(np.prod(shape)), shape, str(path))
+    return None
+
+
+def zone_throughput(cpu_seconds: np.ndarray, zones: int) -> np.ndarray:
+    """Return zone-cycles per CPU-second per rank from rank-summed timers."""
+    values = np.asarray(cpu_seconds, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        throughput = zones / values
+    return np.where((values > 0) & np.isfinite(values), throughput, np.nan)
 
 
 def _key_values(text: str, path: Path, line_number: int) -> dict[str, float]:
@@ -318,8 +404,67 @@ def _write_csv(path: Path, fieldnames: Sequence[str], rows: Iterable[Mapping[str
         writer.writerows(rows)
 
 
+def _throughput_value(cpu_seconds: float, metadata: Optional[ZoneMetadata]) -> Optional[float]:
+    if metadata is None or not np.isfinite(cpu_seconds) or cpu_seconds <= 0:
+        return None
+    return metadata.zones / cpu_seconds
+
+
+def _throughput_text(cpu_seconds: float, metadata: Optional[ZoneMetadata]) -> str:
+    value = _throughput_value(cpu_seconds, metadata)
+    return "n/a" if value is None else f"{value:.3g}"
+
+
+def _throughput_csv(cpu_seconds: float, metadata: Optional[ZoneMetadata]) -> str:
+    value = _throughput_value(cpu_seconds, metadata)
+    return "" if value is None else f"{value:.8g}"
+
+
+def write_throughput_table(
+    path: Path,
+    loop: Mapping[str, np.ndarray],
+    metadata: ZoneMetadata,
+    skip_samples: int,
+    start_cycle: Optional[int],
+) -> None:
+    """Write per-sample whole-loop zone throughput."""
+    mask = _sample_mask(loop["ncycle"], skip_samples, start_cycle)
+    indices = np.flatnonzero(mask)
+    sim_time = loop.get("time", np.full(loop["ncycle"].shape, np.nan))
+    nblocks = loop.get("Nblocks", np.full(loop["ncycle"].shape, np.nan))
+    imbalance = loop.get("All_imb", np.full(loop["ncycle"].shape, np.nan))
+    throughput = zone_throughput(loop["All"], metadata.zones)
+    _write_csv(
+        path,
+        (
+            "ncycle",
+            "simulation_time",
+            "global_zones",
+            "mesh_blocks",
+            "all_cpu_s_per_cycle",
+            "all_imbalance",
+            "zone_cycles_per_cpu_s_per_rank",
+        ),
+        (
+            {
+                "ncycle": int(round(float(loop["ncycle"][index]))),
+                "simulation_time": f"{sim_time[index]:.8g}",
+                "global_zones": metadata.zones,
+                "mesh_blocks": int(round(float(nblocks[index]))),
+                "all_cpu_s_per_cycle": f"{loop['All'][index]:.8g}",
+                "all_imbalance": f"{imbalance[index]:.8g}",
+                "zone_cycles_per_cpu_s_per_rank": f"{throughput[index]:.8g}",
+            }
+            for index in indices
+        ),
+    )
+
+
 def write_tables(
-    output_dir: Path, phases: Sequence[PhaseStats], tasks: Sequence[TaskStats]
+    output_dir: Path,
+    phases: Sequence[PhaseStats],
+    tasks: Sequence[TaskStats],
+    zone_metadata: Optional[ZoneMetadata],
 ) -> None:
     """Write machine-readable loop and task summary tables."""
     _write_csv(
@@ -330,6 +475,7 @@ def write_tables(
             "mean_cpu_s_per_cycle",
             "p05_cpu_s_per_cycle",
             "p95_cpu_s_per_cycle",
+            "median_zone_cycles_per_cpu_s_per_rank",
             "median_share_pct",
             "median_imbalance",
             "p95_imbalance",
@@ -342,6 +488,9 @@ def write_tables(
                 "mean_cpu_s_per_cycle": f"{item.mean:.8g}",
                 "p05_cpu_s_per_cycle": f"{item.p05:.8g}",
                 "p95_cpu_s_per_cycle": f"{item.p95:.8g}",
+                "median_zone_cycles_per_cpu_s_per_rank": _throughput_csv(
+                    item.median, zone_metadata
+                ),
                 "median_share_pct": f"{100 * item.median_share:.8g}",
                 "median_imbalance": f"{item.median_imbalance:.8g}",
                 "p95_imbalance": f"{item.p95_imbalance:.8g}",
@@ -359,6 +508,7 @@ def write_tables(
             "mean_cpu_s_per_cycle",
             "p05_cpu_s_per_cycle",
             "p95_cpu_s_per_cycle",
+            "median_zone_cycles_per_cpu_s_per_rank",
             "median_tasklist_share_pct",
         ),
         (
@@ -369,6 +519,9 @@ def write_tables(
                 "mean_cpu_s_per_cycle": f"{item.mean:.8g}",
                 "p05_cpu_s_per_cycle": f"{item.p05:.8g}",
                 "p95_cpu_s_per_cycle": f"{item.p95:.8g}",
+                "median_zone_cycles_per_cpu_s_per_rank": _throughput_csv(
+                    item.median, zone_metadata
+                ),
                 "median_tasklist_share_pct": f"{100 * item.median_share:.8g}",
             }
             for item in tasks
@@ -386,6 +539,7 @@ def write_report(
     skip_samples: int,
     start_cycle: Optional[int],
     top: int,
+    zone_metadata: Optional[ZoneMetadata],
 ) -> str:
     """Write and return a concise Markdown bottleneck report."""
     mask = _sample_mask(loop["ncycle"], skip_samples, start_cycle)
@@ -399,6 +553,14 @@ def write_report(
         "unknown" if nblocks is None else f"{int(round(float(np.nanmedian(nblocks[mask]))))}"
     )
 
+    throughput: Optional[np.ndarray] = None
+    throughput_first = throughput_last = throughput_change = np.nan
+    if zone_metadata is not None:
+        throughput = zone_throughput(loop["All"][mask], zone_metadata.zones)
+        throughput_first, throughput_last, throughput_change = _quarter_trend(
+            throughput, np.ones(throughput.size, dtype=bool)
+        )
+
     lines = [
         f"# Timing analysis: {paths.prefix}",
         "",
@@ -409,36 +571,105 @@ def write_report(
             f"{bottleneck.median:.3g} CPU-s/cycle, or "
             f"{100 * bottleneck.median_share:.1f}% of total measured CPU time."
         ),
-        "",
-        (
-            f"Total cost changed from {all_first:.3g} to {all_last:.3g} CPU-s/cycle "
-            f"between the first and last quarters ({100 * all_change:+.1f}%). "
-            f"{bottleneck.name} changed from {phase_first:.3g} to {phase_last:.3g} "
-            f"CPU-s/cycle ({100 * phase_change:+.1f}%)."
-        ),
-        "",
-        "## Run and filtering",
-        "",
-        f"- Loop samples analyzed: {int(np.count_nonzero(mask))} of {loop['ncycle'].size}",
-        f"- Cycle range analyzed: {int(cycle[0])}--{int(cycle[-1])}",
-        f"- Timing interval inferred/selected: {cycles_per_sample} cycles",
-        f"- Mesh blocks: {block_text}",
-        f"- Loop timing: `{paths.loop}`",
-        f"- Task timing: `{paths.task}`",
-        "",
-        "Loop values are already normalized per simulation cycle and summed across MPI ranks. "
-        "Task values are divided by the timing-output interval; they sum MeshBlock/thread/rank "
-        "work. Thus both tables report aggregate CPU-seconds per cycle, not wall time.",
-        "",
-        "## Top-level phases",
-        "",
-        "| Phase | Median CPU-s/cycle | Share of `All` | Median imbalance | p95 imbalance |",
-        "|---|---:|---:|---:|---:|",
     ]
+    if throughput is not None:
+        lines.extend(
+            [
+                "",
+                (
+                    f"**Whole-loop throughput:** {np.nanmedian(throughput):.3g} "
+                    "zone-cycles/CPU-s/rank (median)."
+                ),
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            (
+                f"Total cost changed from {all_first:.3g} to {all_last:.3g} CPU-s/cycle "
+                f"between the first and last quarters ({100 * all_change:+.1f}%). "
+                f"{bottleneck.name} changed from {phase_first:.3g} to {phase_last:.3g} "
+                f"CPU-s/cycle ({100 * phase_change:+.1f}%)."
+            ),
+            "",
+            "## Run and filtering",
+            "",
+            f"- Loop samples analyzed: {int(np.count_nonzero(mask))} of {loop['ncycle'].size}",
+            f"- Cycle range analyzed: {int(cycle[0])}--{int(cycle[-1])}",
+            f"- Timing interval inferred/selected: {cycles_per_sample} cycles",
+            f"- Mesh blocks: {block_text}",
+        ]
+    )
+    if zone_metadata is not None:
+        shape = (
+            "not specified"
+            if zone_metadata.shape is None
+            else " × ".join(str(size) for size in zone_metadata.shape)
+        )
+        lines.extend(
+            [
+                f"- Global mesh: {shape} ({zone_metadata.zones:,} zones)",
+                f"- Zone-count source: `{zone_metadata.source}`",
+            ]
+        )
+    lines.extend(
+        [
+            f"- Loop timing: `{paths.loop}`",
+            f"- Task timing: `{paths.task}`",
+            "",
+            "Loop values are already normalized per simulation cycle and summed across MPI ranks. "
+            "Task values are divided by the timing-output interval; they sum MeshBlock/thread/rank "
+            "work. Thus both tables report aggregate CPU-seconds per cycle, not wall time.",
+            "",
+            "## Zone throughput",
+            "",
+        ]
+    )
+    if throughput is None:
+        lines.extend(
+            [
+                "Unavailable because no global mesh size was found. Provide `--mesh NX1,NX2,NX3` "
+                "or `--zones N` to enable this diagnostic.",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                (
+                    f"- Median: **{np.nanmedian(throughput):.3g} zone-cycles/CPU-s/rank** "
+                    f"(p05--p95: {np.nanpercentile(throughput, 5):.3g}--"
+                    f"{np.nanpercentile(throughput, 95):.3g})"
+                ),
+                (
+                    f"- First-to-last-quarter median: {throughput_first:.3g} to "
+                    f"{throughput_last:.3g} ({100 * throughput_change:+.1f}%)"
+                ),
+                "",
+                "The timing file stores CPU time summed over ranks. Therefore "
+                "`(global zones / ranks) / (summed CPU-s / ranks) = global zones / summed CPU-s`; "
+                "the rank count cancels, yielding per-rank computational throughput.",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "## Top-level phases",
+            "",
+            (
+                "| Phase | Median CPU-s/cycle | Zone-cycles/CPU-s/rank | Share of `All` | "
+                "Median imbalance | p95 imbalance |"
+            ),
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+    )
     for item in exclusive[:top]:
         lines.append(
-            f"| {item.name} | {item.median:.3g} | {100 * item.median_share:.2f}% | "
-            f"{item.median_imbalance:.3f} | {item.p95_imbalance:.3f} |"
+            f"| {item.name} | {item.median:.3g} | "
+            f"{_throughput_text(item.median, zone_metadata)} | "
+            f"{100 * item.median_share:.2f}% | {item.median_imbalance:.3f} | "
+            f"{item.p95_imbalance:.3f} |"
         )
     overlap = [item for item in phases if item.overlaps_parent]
     if overlap:
@@ -462,12 +693,19 @@ def write_report(
             [
                 f"### {task_list}",
                 "",
-                "| Task | Median CPU-s/cycle | Share of task-list total |",
-                "|---|---:|---:|",
+                (
+                    "| Task | Median CPU-s/cycle | Zone-cycles/CPU-s/rank | "
+                    "Share of task-list total |"
+                ),
+                "|---|---:|---:|---:|",
             ]
         )
         for item in selected:
-            lines.append(f"| {item.name} | {item.median:.3g} | {100 * item.median_share:.2f}% |")
+            lines.append(
+                f"| {item.name} | {item.median:.3g} | "
+                f"{_throughput_text(item.median, zone_metadata)} | "
+                f"{100 * item.median_share:.2f}% |"
+            )
         lines.append("")
 
     lines.extend(
@@ -574,6 +812,50 @@ def plot_overview(
     plt.close(fig)
 
 
+def plot_throughput(
+    path: Path,
+    loop: Mapping[str, np.ndarray],
+    metadata: ZoneMetadata,
+    skip_samples: int,
+    start_cycle: Optional[int],
+) -> None:
+    """Plot whole-loop zone throughput and its change across the run."""
+    plt = _plot_imports()
+    mask = _sample_mask(loop["ncycle"], skip_samples, start_cycle)
+    cycle = loop["ncycle"][mask]
+    throughput = zone_throughput(loop["All"][mask], metadata.zones)
+    count = max(1, throughput.size // 4)
+    quarter_medians = [
+        float(np.nanmedian(throughput[:count])),
+        float(np.nanmedian(throughput)),
+        float(np.nanmedian(throughput[-count:])),
+    ]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
+    axes[0].plot(cycle, throughput, color="#2a6fbb", linewidth=1.4)
+    axes[0].axhline(quarter_medians[1], color="black", linestyle="--", label="median")
+    axes[0].set_xlabel("cycle")
+    axes[0].set_ylabel("zone-cycles / CPU-s / rank")
+    axes[0].set_title("Whole-loop throughput evolution")
+    axes[0].grid(alpha=0.25)
+    axes[0].legend(frameon=False)
+
+    bars = axes[1].bar(
+        ["first quarter", "all samples", "last quarter"],
+        quarter_medians,
+        color=["#9ecae1", "#4c78a8", "#2ca02c"],
+    )
+    axes[1].bar_label(bars, fmt="%.3g", padding=3)
+    axes[1].set_ylabel("zone-cycles / CPU-s / rank")
+    axes[1].set_title("Median throughput")
+    axes[1].grid(axis="y", alpha=0.25)
+
+    shape = "unknown shape" if metadata.shape is None else " × ".join(map(str, metadata.shape))
+    fig.suptitle(f"TIGRESS++ zone throughput: {shape} = {metadata.zones:,} zones", fontsize=14)
+    fig.savefig(path, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+
 def plot_tasks(path: Path, tasks: Sequence[TaskStats], top: int) -> None:
     """Plot the largest detailed tasks within every task list."""
     plt = _plot_imports()
@@ -606,6 +888,16 @@ def plot_tasks(path: Path, tasks: Sequence[TaskStats], top: int) -> None:
     plt.close(fig)
 
 
+def _parse_mesh(value: str) -> tuple[int, int, int]:
+    try:
+        shape = tuple(int(part.strip()) for part in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--mesh requires three comma-separated integers") from exc
+    if len(shape) != 3 or any(size <= 0 for size in shape):
+        raise argparse.ArgumentTypeError("--mesh requires three positive sizes: NX1,NX2,NX3")
+    return shape
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Analyze TIGRESS++ loop_time.txt and task_time.txt performance outputs."
@@ -616,6 +908,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         help="output directory (default: RUN_DIR/timing_analysis)",
+    )
+    normalization = parser.add_mutually_exclusive_group()
+    normalization.add_argument(
+        "--mesh",
+        type=_parse_mesh,
+        metavar="NX1,NX2,NX3",
+        help="global mesh override for zone-throughput diagnostics",
+    )
+    normalization.add_argument(
+        "--zones",
+        type=int,
+        help="global zone-count override for throughput diagnostics",
     )
     parser.add_argument(
         "--cycles-per-sample",
@@ -642,6 +946,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit("--top must be positive")
     if args.cycles_per_sample is not None and args.cycles_per_sample <= 0:
         raise SystemExit("--cycles-per-sample must be positive")
+    if args.zones is not None and args.zones <= 0:
+        raise SystemExit("--zones must be positive")
 
     paths = discover_timing_files(args.run_dir, args.prefix)
     loop = load_loop_time(paths.loop)
@@ -649,6 +955,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cycles_per_sample = args.cycles_per_sample or infer_cycles_per_sample(task_lists)
     phases = summarize_loop(loop, args.skip_samples, args.start_cycle)
     tasks = summarize_tasks(task_lists, cycles_per_sample, args.skip_samples, args.start_cycle)
+    zone_metadata = discover_zone_metadata(args.run_dir, args.mesh, args.zones)
 
     output_dir = (
         args.output_dir.expanduser().resolve()
@@ -656,7 +963,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else args.run_dir.expanduser().resolve() / "timing_analysis"
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    write_tables(output_dir, phases, tasks)
+    write_tables(output_dir, phases, tasks, zone_metadata)
+    if zone_metadata is not None:
+        write_throughput_table(
+            output_dir / "throughput.csv",
+            loop,
+            zone_metadata,
+            args.skip_samples,
+            args.start_cycle,
+        )
     report = write_report(
         output_dir / "timing_report.md",
         paths,
@@ -667,6 +982,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.skip_samples,
         args.start_cycle,
         args.top,
+        zone_metadata,
     )
     if not args.no_plots:
         plot_overview(
@@ -677,9 +993,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.start_cycle,
         )
         plot_tasks(output_dir / "task_breakdown.png", tasks, args.top)
+        if zone_metadata is not None:
+            plot_throughput(
+                output_dir / "timing_throughput.png",
+                loop,
+                zone_metadata,
+                args.skip_samples,
+                args.start_cycle,
+            )
 
     main_finding = report.split("## Main finding\n\n", 1)[1].split("\n", 1)[0]
     print(main_finding.replace("**", ""))
+    if zone_metadata is None:
+        print("Zone throughput unavailable; provide --mesh NX1,NX2,NX3 or --zones N.")
+    else:
+        mask = _sample_mask(loop["ncycle"], args.skip_samples, args.start_cycle)
+        median_rate = float(np.nanmedian(zone_throughput(loop["All"][mask], zone_metadata.zones)))
+        print(f"Whole-loop throughput: {median_rate:.3g} zone-cycles/CPU-s/rank")
     print(f"Wrote timing analysis to {output_dir}")
     return 0
 
