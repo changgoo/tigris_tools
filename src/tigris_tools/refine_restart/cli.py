@@ -119,6 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         block_size=args.block_size,
         figure_path=args.figure,
         figure_slice=args.figure_slice,
+        verify=args.verify,
         verbose=args.verbose,
     )
     return 0

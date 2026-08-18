@@ -37,6 +37,7 @@ def refine_restart(
     block_size: tuple[int, int, int] | None = None,
     figure_path: str | Path | None = None,
     figure_slice: str = "x3:mid",
+    verify: bool = False,
     verbose: int = 0,
 ) -> None:
     if factor != 2:
@@ -54,8 +55,15 @@ def refine_restart(
             out_block_size,
             schema.prng_record_bytes,
         )
-        out_blocks_per_parent = chunks_per_parent[0] * chunks_per_parent[1] * chunks_per_parent[2]
-        out_nbtotal = len(index.blocks) * out_blocks_per_parent
+        records = _plan_refined_payloads(
+            reader,
+            schema,
+            out_block_size,
+            chunks_per_parent,
+            out_header,
+            verbose,
+        )
+        out_nbtotal = len(records)
         figure = (
             ComparisonFigure(
                 index.header,
@@ -77,9 +85,10 @@ def refine_restart(
                 out.write(out_params.encode("ascii"))
                 out.write(layout.pack_mesh_header(out_header))
                 out.write(index.user_mesh_data)
-                idlist_pos = out.tell()
-                out.write(b"\0" * (out_nbtotal * layout.ID_LIST_RECORD_STRUCT.size))
-                records = _write_refined_payloads(
+                for loc, size in records:
+                    out.write(layout.pack_id_record(loc, 1.0, size))
+                payload_offsets = _payload_offsets(out.tell(), records)
+                payload_end = _write_refined_payloads(
                     reader,
                     out,
                     schema,
@@ -89,11 +98,19 @@ def refine_restart(
                     factor,
                     figure,
                     verbose,
+                    records,
+                    payload_offsets,
                 )
+                out.seek(payload_end)
                 _write_prng(out, schema, out_nbtotal)
-                out.seek(idlist_pos)
-                for loc, size in records:
-                    out.write(layout.pack_id_record(loc, 1.0, size))
+            if verify:
+                _verify_refined_output(
+                    tmp_path,
+                    out_header,
+                    out_block_size,
+                    records,
+                    schema.prng_record_bytes,
+                )
             tmp_path.replace(output_path)
             if figure is not None:
                 figure.save(figure_path)
@@ -163,6 +180,80 @@ def infer_schema(reader: RestartReader) -> RestartSchema:
     )
 
 
+def _plan_refined_payloads(
+    reader: RestartReader,
+    schema: RestartSchema,
+    out_block_size: tuple[int, int, int],
+    chunks_per_parent: tuple[int, int, int],
+    out_header: layout.MeshHeader,
+    verbose: int,
+) -> list[tuple[layout.LogicalLocation, int]]:
+    assert reader.index is not None
+    fixed_before, fixed_after = _fixed_payload_sizes(
+        out_block_size,
+        schema.nscalars,
+        schema.ncrg,
+        schema.magnetic_fields,
+        schema.cr_enabled,
+    )
+    fixed_size = fixed_before + fixed_after + schema.user_meshblock_tail_bytes
+    if schema.particle_nreal:
+        fixed_size += 2 * layout.INT_SIZE
+    particle_stride = (
+        schema.particle_nint * layout.INT_SIZE + schema.particle_nreal * layout.REAL_SIZE
+    )
+    sizes: dict[layout.LogicalLocation, int] = {}
+
+    for parent_index, block in enumerate(reader.index.blocks):
+        payload = (
+            _parse_payload(reader.read_block_bytes(block), schema)
+            if schema.particle_nreal
+            else None
+        )
+        parent_bounds = _parent_bounds(block.loc, reader.index.header, schema.block_size)
+        for loc, _, bounds in _child_descriptors(
+            block.loc,
+            parent_bounds,
+            chunks_per_parent,
+            out_header.root_level,
+        ):
+            npar = 0
+            if payload is not None:
+                child_particles = _child_particles(payload["particles"], bounds)
+                npar = child_particles[0]
+            if loc in sizes:
+                raise ValueError(f"duplicate refined MeshBlock location {loc}")
+            sizes[loc] = fixed_size + npar * particle_stride
+        if verbose and (parent_index + 1) % 16 == 0:
+            print(
+                "refine_restart.convert: "
+                f"planned parents={parent_index + 1}/{len(reader.index.blocks)}"
+            )
+
+    locations = _uniform_root_locations(out_header, out_block_size)
+    if len(locations) != out_header.nbtotal or set(locations) != set(sizes):
+        missing = set(locations) - set(sizes)
+        extra = set(sizes) - set(locations)
+        raise ValueError(
+            "refined MeshBlock locations do not match the native root tree: "
+            f"expected={len(locations)} planned={len(sizes)} "
+            f"missing={len(missing)} extra={len(extra)}"
+        )
+    return [(loc, sizes[loc]) for loc in locations]
+
+
+def _payload_offsets(
+    payload_start: int,
+    records: list[tuple[layout.LogicalLocation, int]],
+) -> dict[layout.LogicalLocation, int]:
+    offsets = {}
+    offset = payload_start
+    for loc, size in records:
+        offsets[loc] = offset
+        offset += size
+    return offsets
+
+
 def _write_refined_payloads(
     reader: RestartReader,
     out: BinaryIO,
@@ -173,9 +264,12 @@ def _write_refined_payloads(
     factor: int,
     figure: ComparisonFigure | None,
     verbose: int,
-) -> list[tuple[layout.LogicalLocation, int]]:
+    records: list[tuple[layout.LogicalLocation, int]],
+    payload_offsets: dict[layout.LogicalLocation, int],
+) -> int:
     assert reader.index is not None
-    records: list[tuple[layout.LogicalLocation, int]] = []
+    planned_sizes = dict(records)
+    written: set[layout.LogicalLocation] = set()
     for parent_index, block in enumerate(reader.index.blocks):
         payload = _parse_payload(reader.read_block_bytes(block), schema)
         refined = _refined_payload(payload, factor)
@@ -193,13 +287,23 @@ def _write_refined_payloads(
             factor,
         )
         for loc, child_bytes in children:
+            if loc in written:
+                raise ValueError(f"duplicate refined MeshBlock payload {loc}")
+            if len(child_bytes) != planned_sizes[loc]:
+                raise ValueError(
+                    f"planned payload size for {loc} was {planned_sizes[loc]}, "
+                    f"generated {len(child_bytes)}"
+                )
+            out.seek(payload_offsets[loc])
             out.write(child_bytes)
-            records.append((loc, len(child_bytes)))
+            written.add(loc)
         if verbose and (parent_index + 1) % 16 == 0:
             print(
                 f"refine_restart.convert: refined parents={parent_index + 1}/{len(reader.index.blocks)}"
             )
-    return records
+    if written != set(planned_sizes):
+        raise ValueError(f"wrote {len(written)} of {len(planned_sizes)} refined payloads")
+    return max(payload_offsets[loc] + size for loc, size in records)
 
 
 def _parse_payload(data: bytes, schema: RestartSchema) -> dict[str, object]:
@@ -266,34 +370,30 @@ def _split_refined_payload(
 ):
     children = []
     parent_bounds = _parent_bounds(parent_loc, header, schema.block_size)
-    for cz in range(chunks_per_parent[2]):
-        for cy in range(chunks_per_parent[1]):
-            for cx in range(chunks_per_parent[0]):
-                loc = layout.LogicalLocation(
-                    parent_loc.lx1 * chunks_per_parent[0] + cx,
-                    parent_loc.lx2 * chunks_per_parent[1] + cy,
-                    parent_loc.lx3 * chunks_per_parent[2] + cz,
-                    out_root_level,
-                )
-                bounds = _chunk_bounds(parent_bounds, chunks_per_parent, (cx, cy, cz))
-                child_particles = (
-                    _child_particles(payload["particles"], bounds)
-                    if payload["particles"] is not None
-                    else None
-                )
-                children.append(
-                    (
-                        loc,
-                        _pack_child(
-                            refined,
-                            child_particles,
-                            payload["tail"],
-                            schema,
-                            out_block_size,
-                            (cx, cy, cz),
-                        ),
-                    )
-                )
+    for loc, child, bounds in _child_descriptors(
+        parent_loc,
+        parent_bounds,
+        chunks_per_parent,
+        out_root_level,
+    ):
+        child_particles = (
+            _child_particles(payload["particles"], bounds)
+            if payload["particles"] is not None
+            else None
+        )
+        children.append(
+            (
+                loc,
+                _pack_child(
+                    refined,
+                    child_particles,
+                    payload["tail"],
+                    schema,
+                    out_block_size,
+                    child,
+                ),
+            )
+        )
     return children
 
 
@@ -397,6 +497,28 @@ def _parent_bounds(
     return tuple(
         (mins[i] + locs[i] * lengths[i], mins[i] + (locs[i] + 1) * lengths[i]) for i in range(3)
     )
+
+
+def _child_descriptors(
+    parent_loc: layout.LogicalLocation,
+    parent_bounds,
+    chunks_per_parent: tuple[int, int, int],
+    out_root_level: int,
+):
+    for cz in range(chunks_per_parent[2]):
+        for cy in range(chunks_per_parent[1]):
+            for cx in range(chunks_per_parent[0]):
+                child = (cx, cy, cz)
+                yield (
+                    layout.LogicalLocation(
+                        parent_loc.lx1 * chunks_per_parent[0] + cx,
+                        parent_loc.lx2 * chunks_per_parent[1] + cy,
+                        parent_loc.lx3 * chunks_per_parent[2] + cz,
+                        out_root_level,
+                    ),
+                    child,
+                    _chunk_bounds(parent_bounds, chunks_per_parent, child),
+                )
 
 
 def _chunk_bounds(parent_bounds, chunks_per_parent, child):
@@ -535,6 +657,67 @@ def _chunks_per_parent(
             )
         chunks.append(refined // out_axis)
     return tuple(chunks)
+
+
+def _uniform_root_locations(
+    header: layout.MeshHeader,
+    block_size: tuple[int, int, int],
+) -> tuple[layout.LogicalLocation, ...]:
+    mesh_size = (header.mesh_size.nx1, header.mesh_size.nx2, header.mesh_size.nx3)
+    grid = tuple(mesh // block for mesh, block in zip(mesh_size, block_size))
+    active_dims = 3 if grid[2] > 1 else 2 if grid[1] > 1 else 1
+    nleaf = 1 << active_dims
+    locations: list[layout.LogicalLocation] = []
+
+    def visit(level: int, lx1: int, lx2: int, lx3: int) -> None:
+        if level == header.root_level:
+            locations.append(layout.LogicalLocation(lx1, lx2, lx3, level))
+            return
+        level_factor = 1 << (header.root_level - level - 1)
+        for child in range(nleaf):
+            child_coords = (
+                lx1 * 2 + (child & 1),
+                lx2 * 2 + ((child >> 1) & 1),
+                lx3 * 2 + ((child >> 2) & 1),
+            )
+            if all(
+                coord * level_factor < limit for coord, limit in zip(child_coords, grid)
+            ):
+                visit(level + 1, *child_coords)
+
+    visit(0, 0, 0, 0)
+    return tuple(locations)
+
+
+def _verify_refined_output(
+    path: Path,
+    expected_header: layout.MeshHeader,
+    expected_block_size: tuple[int, int, int],
+    expected_records: list[tuple[layout.LogicalLocation, int]],
+    prng_record_bytes: int,
+) -> None:
+    with RestartReader(path) as reader:
+        assert reader.index is not None
+        index = reader.index
+    if index.header != expected_header:
+        raise ValueError("verified restart header differs from the planned header")
+    actual_block_size = (
+        index.params.get_int("meshblock", "nx1"),
+        index.params.get_int("meshblock", "nx2"),
+        index.params.get_int("meshblock", "nx3"),
+    )
+    if actual_block_size != expected_block_size:
+        raise ValueError(
+            f"verified MeshBlock size {actual_block_size} differs from {expected_block_size}"
+        )
+    actual_records = [(block.loc, block.byte_size) for block in index.blocks]
+    if actual_records != expected_records:
+        raise ValueError("verified restart ID table is not in native root-tree order")
+    expected_file_size = index.payload_end + len(index.blocks) * prng_record_bytes
+    if index.file_size != expected_file_size:
+        raise ValueError(
+            f"verified restart size {index.file_size} differs from {expected_file_size}"
+        )
 
 
 def _root_level_for_grid(nrb: tuple[int, int, int]) -> int:
