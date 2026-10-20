@@ -195,6 +195,13 @@ cell's value** (piecewise-constant / volume-copy). This guarantees
 conservation for cell-centered quantities and keeps face-centered fields
 divergence-free trivially.
 
+User MeshBlock data (section 5, item 7) are copied verbatim into the first
+child of each parent block, and the remaining children receive zeros. In
+TIGRESS++ problem generators these arrays hold per-block running sums that
+history outputs add over all blocks (cumulative boundary mass loss, removed
+particle mass, failure counters, total gas mass), so this keeps their
+mesh-wide totals across refinement.
+
 ### Mesh Tree and Metadata
 
 Refinement changes the number of meshblocks, the block-to-rank mapping, and

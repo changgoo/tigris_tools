@@ -381,13 +381,16 @@ def _split_refined_payload(
             if payload["particles"] is not None
             else None
         )
+        # User MeshBlock data are mostly per-block running sums that the history output
+        # adds over all blocks; keep them on one child so mesh-wide totals are preserved.
+        tail = payload["tail"] if child == (0, 0, 0) else bytes(len(payload["tail"]))
         children.append(
             (
                 loc,
                 _pack_child(
                     refined,
                     child_particles,
-                    payload["tail"],
+                    tail,
                     schema,
                     out_block_size,
                     child,
@@ -435,7 +438,7 @@ def _pack_child(
         chunks.append(_child_cell(refined["cr"], out_block_size, child).tobytes(order="C"))
     if schema.nscalars:
         chunks.append(_child_cell(refined["scalars"], out_block_size, child).tobytes(order="C"))
-    chunks.append(b"\0" * len(tail))
+    chunks.append(bytes(tail))
     return b"".join(chunks)
 
 

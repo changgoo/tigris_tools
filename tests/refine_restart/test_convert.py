@@ -144,6 +144,64 @@ Number_of_scalars = 0
     assert index.blocks[0].loc == layout.LogicalLocation(0, 0, 0, 0)
 
 
+
+def test_refine_keeps_user_meshblock_data_on_first_child_only(tmp_path):
+    params = b"""<mesh>
+nx1 = 2
+nx2 = 2
+nx3 = 2
+<meshblock>
+nx1 = 2
+nx2 = 2
+nx3 = 2
+<configure>
+Magnetic_fields = OFF
+Cosmic_Ray_Transport = OFF
+Number_of_scalars = 0
+<restart>
+nreal_user_meshblock_data = 1
+real_user_meshblock_data_size_0 = 16
+<par_end>
+"""
+    region = layout.RegionSize.from_bounds(
+        x1min=0.0,
+        x2min=0.0,
+        x3min=0.0,
+        x1max=1.0,
+        x2max=1.0,
+        x3max=1.0,
+        nx1=2,
+        nx2=2,
+        nx3=2,
+    )
+    header = layout.MeshHeader(1, 0, region, 0.0, 0.1, 1)
+    hydro = np.ones(layout.cell_centered_shape(layout.NHYDRO, (2, 2, 2)), dtype=np.float64)
+    tail = np.array([3.0, 5.0]).tobytes()
+    payload = hydro.tobytes() + tail
+    src = tmp_path / "user_data_in.rst"
+    dst = tmp_path / "user_data_out.rst"
+    src.write_bytes(
+        params
+        + layout.pack_mesh_header(header)
+        + layout.pack_id_record(layout.LogicalLocation(0, 0, 0, 0), 1.0, len(payload))
+        + payload
+    )
+
+    refine_restart(src, dst, factor=2, verify=True)
+
+    with RestartReader(dst) as reader:
+        assert reader.index is not None
+        schema = infer_schema(reader)
+        tails = {
+            block.loc: _parse_payload(reader.read_block_bytes(block), schema)["tail"]
+            for block in reader.index.blocks
+        }
+
+    assert len(tails) == 8
+    assert tails.pop(layout.LogicalLocation(0, 0, 0, 1)) == tail
+    assert all(child_tail == bytes(len(tail)) for child_tail in tails.values())
+
+
 def test_non_cubic_refinement_writes_native_tree_order_and_matching_payloads(tmp_path):
     params = b"""<mesh>
 nx1 = 4

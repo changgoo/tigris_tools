@@ -68,8 +68,11 @@ multiple input parents.
 - Generalize particle schema detection. Current support covers the TIGRESS++
   complex-particle layouts seen so far, including shear-periodic `ish`.
 - Preserve or deliberately reconstruct user MeshBlock data by semantic type.
-  Current refinement zeros/copies opaque tail bytes conservatively enough for
-  tested restarts, but module-specific counters may need better policies.
+  Current refinement treats the user MeshBlock data as opaque bytes: each
+  parent's bytes go to its first child and the other children are zeroed, so
+  per-block sums (cumulative mass loss, counters, total mass) keep their
+  mesh-wide totals. Non-additive entries such as min/max values are only
+  correct after the code recomputes them.
 - PRNG streams are resized and reseeded, not made statistically identical to
   what an equivalent high-resolution run would have produced.
 - Large conversions are serial and write one temporary file next to the
