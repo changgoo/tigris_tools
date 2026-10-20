@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from typing import BinaryIO, Mapping
 
 PAR_END = "<par_end>"
-MAX_PARAMETER_BYTES = 40 * 1024
+# ParameterInput::LoadFromFile reads 4096-byte chunks and aborts only when <par_end> is still
+# missing after the eleventh chunk, so the marker must end within the first 11 * 4096 bytes.
+MAX_PARAMETER_BYTES = 11 * 4096
 _BLOCK_RE = re.compile(r"^\s*<([^>]+)>\s*(?:[#;].*)?$")
 _KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_+\-./]+)(\s*=\s*)(.*?)(\s*(?:[#;].*)?)$")
 
@@ -65,7 +67,21 @@ class ParameterBlock:
             output.append(raw_line)
         if remaining:
             raise ValueError("parameter block is missing <par_end>")
-        return "".join(output)
+        text = "".join(output)
+        check_parameter_size(text)
+        return text
+
+
+def check_parameter_size(text: str) -> None:
+    """Raise if TIGRESS++ could not find ``<par_end>`` in ``text`` on restart."""
+    end = text.find(PAR_END)
+    if end < 0:
+        raise ValueError("parameter block is missing <par_end>")
+    if end + len(PAR_END) > MAX_PARAMETER_BYTES:
+        raise ValueError(
+            f"<par_end> ends at byte {end + len(PAR_END)}, beyond the native "
+            f"{MAX_PARAMETER_BYTES}-byte restart header limit"
+        )
 
 
 def _append_missing_updates(
@@ -116,13 +132,17 @@ def parse_parameter_text(text: str) -> ParameterBlock:
 def read_parameter_block(stream: BinaryIO) -> ParameterBlock:
     chunks: list[bytes] = []
     total = 0
-    while total <= MAX_PARAMETER_BYTES:
+    while total < MAX_PARAMETER_BYTES:
         line = stream.readline()
         if not line:
             raise EOFError("restart parameter block ended before <par_end>")
         chunks.append(line)
         total += len(line)
         if line.strip() == PAR_END.encode("ascii"):
+            if total - len(line) + line.index(PAR_END.encode("ascii")) + len(PAR_END) > (
+                MAX_PARAMETER_BYTES
+            ):
+                break
             try:
                 return parse_parameter_text(b"".join(chunks).decode("ascii"))
             except UnicodeDecodeError as exc:
