@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from typing import BinaryIO, Mapping
 
 PAR_END = "<par_end>"
-MAX_PARAMETER_BYTES = 40 * 1024
+# Guard against scanning a file that is not a restart. TIGRESS-NCR parameter blocks are
+# already over 40 KiB (41685 bytes for an 8 pc MHD checkpoint); Athena++ itself has no cap.
+MAX_PARAMETER_BYTES = 1024 * 1024
 _BLOCK_RE = re.compile(r"^\s*<([^>]+)>\s*(?:[#;].*)?$")
 _KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_+\-./]+)(\s*=\s*)(.*?)(\s*(?:[#;].*)?)$")
 
