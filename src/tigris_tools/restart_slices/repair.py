@@ -12,7 +12,9 @@ from tigris_tools.refine_restart import layout
 from tigris_tools.refine_restart.convert import (
     RestartSchema,
     _fixed_payload_sizes,
+    _output_prng_state,
     _parse_payload,
+    _parse_prng_records,
     _patched_params,
     _write_prng,
     infer_schema,
@@ -73,11 +75,12 @@ def repair_rank_shifted_restart(
     )
     nrandom = params.get_int("random", "nrandom", 0) or 0
     prng_record_bytes = nrandom * layout.PRNG_RECORD_STRUCT.size
+    source_prng = _read_source_prng(input_path, index, prng_record_bytes, verbose, log)
     output_params = _patched_params(
         params,
         index.header,
         block_size,
-        prng_record_bytes,
+        _output_prng_state(source_prng, prng_record_bytes, 0),
     )
     tail_bytes = _user_meshblock_data_size(params)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
@@ -123,7 +126,7 @@ def repair_rank_shifted_restart(
                 user_meshblock_tail_bytes=tail_bytes,
                 prng_record_bytes=prng_record_bytes,
             )
-            _write_prng(output, schema, len(index.blocks))
+            _write_prng(output, source_prng, schema.prng_record_bytes, len(index.blocks))
             output.flush()
             os.fsync(output.fileno())
         tmp_path.replace(output_path)
@@ -236,6 +239,35 @@ def validate_repaired_restart(
         "payload_bytes": payload_bytes,
         "finite_arrays": finite_arrays,
     }
+
+
+def _read_source_prng(
+    input_path: Path,
+    index,
+    prng_record_bytes: int,
+    verbose: bool,
+    log: TextIO | None,
+) -> list[list[tuple[int, int]]]:
+    """The input's per-rank PRNG records, or [] when the PRNG section has an unexpected size.
+
+    With the records, generators shared by every rank (the ray rotation) keep their state;
+    a record damaged by overlapping writes breaks that agreement, so the generator is
+    reseeded per rank instead of copied.
+    """
+    if prng_record_bytes <= 0:
+        return []
+    trailing = index.file_size - index.payload_end
+    if trailing != len(index.blocks) * prng_record_bytes:
+        if verbose:
+            print(
+                f"repair_restart: PRNG section is {trailing} bytes, expected "
+                f"{len(index.blocks) * prng_record_bytes}; reseeding every generator per rank",
+                file=log,
+            )
+        return []
+    with input_path.open("rb") as source:
+        source.seek(index.payload_end)
+        return _parse_prng_records(source.read(trailing), prng_record_bytes)
 
 
 def _repair_overlap_edges(

@@ -4,7 +4,7 @@ import numpy as np
 
 from tigris_tools.refine_restart import layout
 from tigris_tools.refine_restart.convert import (
-    RestartSchema,
+    _output_prng_state,
     _parse_payload,
     _particle_shape,
     _patched_params,
@@ -74,7 +74,9 @@ count = 100
     )
     header = layout.MeshHeader(1, 0, region, 0, 0, 0)
     prng_bytes = 3 * layout.PRNG_RECORD_STRUCT.size
-    patched = parse_parameter_text(_patched_params(params, header, (2, 1, 1), prng_bytes))
+    patched = parse_parameter_text(
+        _patched_params(params, header, (2, 1, 1), _output_prng_state([], prng_bytes, 0))
+    )
 
     for index in range(3):
         seed = patched.get_int(f"random{index}", "seed")
@@ -82,12 +84,98 @@ count = 100
         assert len(str(seed)) == 20
         assert patched.get_int(f"random{index}", "count") == 0
 
-    schema = RestartSchema((2, 1, 1), 0, 1, False, False, 0, 0, 0, prng_bytes)
     stream = BytesIO()
-    _write_prng(stream, schema, 1)
+    _write_prng(stream, [], prng_bytes, 1)
     records = np.frombuffer(stream.getvalue(), dtype=layout.UINT64_DTYPE).reshape(3, 2)
     assert records[:, 0].tolist() == [_prng_seed(0, index) for index in range(3)]
     assert records[:, 1].tolist() == [0, 0, 0]
+
+
+def test_prng_shared_by_every_source_rank_is_kept_on_every_output_rank():
+    # generator 0 is per-rank (feedback), generator 1 is shared (rayt_healpix)
+    source = [[(2 + 384 * rank, 0), (0, 131319)] for rank in range(3)]
+    prng_bytes = 2 * layout.PRNG_RECORD_STRUCT.size
+
+    stream = BytesIO()
+    _write_prng(stream, source, prng_bytes, 5)
+    records = np.frombuffer(stream.getvalue(), dtype=layout.UINT64_DTYPE).reshape(5, 2, 2)
+
+    assert records[:, 1].tolist() == [[0, 131319]] * 5
+    assert records[:, 0].tolist() == [[_prng_seed(rank, 0), 0] for rank in range(5)]
+    assert _output_prng_state(source, prng_bytes, 0) == [(_prng_seed(0, 0), 0), (0, 131319)]
+
+
+def test_single_rank_source_keeps_every_generator():
+    source = [[(2, 0), (0, 131319)]]
+    prng_bytes = 2 * layout.PRNG_RECORD_STRUCT.size
+
+    for rank in range(4):
+        assert _output_prng_state(source, prng_bytes, rank) == [(2, 0), (0, 131319)]
+
+
+def test_refine_copies_the_source_prng_state_to_every_output_rank(tmp_path):
+    params = b"""<mesh>
+nx1 = 2
+nx2 = 2
+nx3 = 2
+<meshblock>
+nx1 = 2
+nx2 = 2
+nx3 = 2
+<configure>
+Magnetic_fields = OFF
+Cosmic_Ray_Transport = OFF
+Number_of_scalars = 0
+<random>
+nrandom = 2
+<random0>
+name = feedback
+seed = 2
+count = 0
+<random1>
+name = rayt_healpix
+seed = 0
+count = 131319
+<par_end>
+"""
+    region = layout.RegionSize.from_bounds(
+        x1min=0.0,
+        x2min=0.0,
+        x3min=0.0,
+        x1max=1.0,
+        x2max=1.0,
+        x3max=1.0,
+        nx1=2,
+        nx2=2,
+        nx3=2,
+    )
+    header = layout.MeshHeader(1, 0, region, 0.0, 0.1, 1)
+    payload = np.arange(
+        np.prod(layout.cell_centered_shape(layout.NHYDRO, (2, 2, 2))),
+        dtype=np.float64,
+    ).tobytes()
+    prng = layout.PRNG_RECORD_STRUCT.pack(2, 0) + layout.PRNG_RECORD_STRUCT.pack(0, 131319)
+    src = tmp_path / "in.rst"
+    dst = tmp_path / "out.rst"
+    src.write_bytes(
+        params
+        + layout.pack_mesh_header(header)
+        + layout.pack_id_record(layout.LogicalLocation(0, 0, 0, 0), 1.0, len(payload))
+        + payload
+        + prng
+    )
+
+    refine_restart(src, dst, factor=2)
+
+    with RestartReader(dst) as reader:
+        assert reader.index is not None
+        nblocks = len(reader.index.blocks)
+        trailing = reader.read_trailing_bytes()
+        out_params = reader.index.params
+    assert nblocks == 8
+    assert trailing == prng * nblocks
+    assert out_params.get_int("random1", "seed") == 0
+    assert out_params.get_int("random1", "count") == 131319
 
 
 def test_refine_can_change_meshblock_size(tmp_path):

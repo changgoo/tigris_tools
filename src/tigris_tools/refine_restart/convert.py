@@ -49,11 +49,12 @@ def refine_restart(
         out_block_size = block_size or schema.block_size
         chunks_per_parent = _chunks_per_parent(schema.block_size, out_block_size, factor)
         out_header = _refined_header(index.header, out_block_size, factor)
+        source_prng = _read_prng_records(reader, schema.prng_record_bytes)
         out_params = _patched_params(
             index.params,
             out_header,
             out_block_size,
-            schema.prng_record_bytes,
+            _output_prng_state(source_prng, schema.prng_record_bytes, 0),
         )
         records = _plan_refined_payloads(
             reader,
@@ -102,7 +103,7 @@ def refine_restart(
                     payload_offsets,
                 )
                 out.seek(payload_end)
-                _write_prng(out, schema, out_nbtotal)
+                _write_prng(out, source_prng, schema.prng_record_bytes, out_nbtotal)
             if verify:
                 _verify_refined_output(
                     tmp_path,
@@ -590,7 +591,7 @@ def _patched_params(
     params: ParameterBlock,
     header: layout.MeshHeader,
     block_size: tuple[int, int, int],
-    prng_record_bytes: int = 0,
+    prng_rank0_state: list[tuple[int, int]] | None = None,
 ) -> str:
     updates = {
         ("mesh", "nx1"): header.mesh_size.nx1,
@@ -600,7 +601,7 @@ def _patched_params(
         ("meshblock", "nx2"): block_size[1],
         ("meshblock", "nx3"): block_size[2],
     }
-    updates.update(_prng_parameter_updates(prng_record_bytes))
+    updates.update(_prng_parameter_updates(prng_rank0_state or []))
     return params.patched(updates)
 
 
@@ -735,32 +736,93 @@ def _infer_prng_record_bytes(index) -> int:
     )
 
 
-def _write_prng(out: BinaryIO, schema: RestartSchema, out_nbtotal: int) -> None:
-    if schema.prng_record_bytes <= 0:
-        return
-    nprng = schema.prng_record_bytes // layout.PRNG_RECORD_STRUCT.size
-    for rank in range(out_nbtotal):
-        for p in range(nprng):
-            seed = _prng_seed(rank, p)
-            out.write(layout.PRNG_RECORD_STRUCT.pack(seed, 0))
-
-
-def _prng_parameter_updates(prng_record_bytes: int) -> dict[tuple[str, str], object]:
-    if prng_record_bytes <= 0:
-        return {}
+def _prng_count(prng_record_bytes: int) -> int:
     if prng_record_bytes % layout.PRNG_RECORD_STRUCT.size != 0:
         raise ValueError(
             f"PRNG record size {prng_record_bytes} is not divisible by "
             f"{layout.PRNG_RECORD_STRUCT.size}"
         )
-    nprng = prng_record_bytes // layout.PRNG_RECORD_STRUCT.size
-    updates: dict[tuple[str, str], object] = {("random", "nrandom"): nprng}
-    for index in range(nprng):
+    return prng_record_bytes // layout.PRNG_RECORD_STRUCT.size
+
+
+def _read_prng_records(
+    reader: RestartReader, prng_record_bytes: int
+) -> list[list[tuple[int, int]]]:
+    """Source PRNG state as [rank][generator] -> (seed, count)."""
+    if prng_record_bytes <= 0:
+        return []
+    return _parse_prng_records(reader.read_trailing_bytes(), prng_record_bytes)
+
+
+def _parse_prng_records(data: bytes, prng_record_bytes: int) -> list[list[tuple[int, int]]]:
+    """Split a PRNG section into [rank][generator] -> (seed, count)."""
+    nprng = _prng_count(prng_record_bytes)
+    if len(data) % prng_record_bytes != 0:
+        raise ValueError(
+            f"PRNG section of {len(data)} bytes is not a whole number of "
+            f"{prng_record_bytes}-byte rank records"
+        )
+    nrank = len(data) // prng_record_bytes
+    return [
+        [
+            layout.PRNG_RECORD_STRUCT.unpack_from(
+                data, rank * prng_record_bytes + p * layout.PRNG_RECORD_STRUCT.size
+            )
+            for p in range(nprng)
+        ]
+        for rank in range(nrank)
+    ]
+
+
+def _output_prng_state(
+    source: list[list[tuple[int, int]]], prng_record_bytes: int, rank: int
+) -> list[tuple[int, int]]:
+    """PRNG state of one output rank.
+
+    A generator whose (seed, count) is the same on every source rank is a stream that all
+    ranks must share (e.g. rayt_healpix, the HEALPix ray rotation: ranks with different
+    rotations send split photons to ranks without an exit buffer). It keeps that state on
+    every output rank. Generators that differ between source ranks are per-rank streams and
+    are reseeded per output rank. A single-rank source cannot tell the two apart, so all of
+    its generators are kept (identical per-rank streams are harmless; a desynchronized ray
+    rotation is not). Without source records every generator is reseeded per rank.
+    """
+    if prng_record_bytes <= 0:
+        return []
+    state = []
+    for p in range(_prng_count(prng_record_bytes)):
+        shared = {records[p] for records in source}
+        if len(shared) == 1:
+            state.append(next(iter(shared)))
+        else:
+            state.append((_prng_seed(rank, p), 0))
+    return state
+
+
+def _write_prng(
+    out: BinaryIO,
+    source: list[list[tuple[int, int]]],
+    prng_record_bytes: int,
+    out_nbtotal: int,
+) -> None:
+    if prng_record_bytes <= 0:
+        return
+    for rank in range(out_nbtotal):
+        for seed, count in _output_prng_state(source, prng_record_bytes, rank):
+            out.write(layout.PRNG_RECORD_STRUCT.pack(seed, count))
+
+
+def _prng_parameter_updates(rank0_state: list[tuple[int, int]]) -> dict[tuple[str, str], object]:
+    if not rank0_state:
+        return {}
+    updates: dict[tuple[str, str], object] = {("random", "nrandom"): len(rank0_state)}
+    for index, (seed, count) in enumerate(rank0_state):
         # Keep the textual rank-0 state consistent with the first binary PRNG
-        # record.  The 20-digit seed also fixes ParameterDump's column width on
-        # every MPI rank, even after the binary state is loaded per rank.
-        updates[(f"random{index}", "seed")] = _prng_seed(0, index)
-        updates[(f"random{index}", "count")] = 0
+        # record.  For reseeded per-rank streams the 20-digit seed also fixes
+        # ParameterDump's column width on every MPI rank, even after the binary
+        # state is loaded per rank; a shared stream has the same value on all ranks.
+        updates[(f"random{index}", "seed")] = seed
+        updates[(f"random{index}", "count")] = count
     return updates
 
 

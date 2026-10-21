@@ -50,6 +50,20 @@ class RestartReader:
             self._stream.close()
             self._stream = None
 
+    def read_trailing_bytes(self) -> bytes:
+        """Return the bytes after the last block payload (the PRNG section, if any)."""
+        if self._stream is None or self.index is None:
+            raise RuntimeError("reader is not open")
+        size = self.index.file_size - self.index.payload_end
+        self._stream.seek(self.index.payload_end)
+        data = self._stream.read(size)
+        if len(data) != size:
+            raise EOFError(
+                f"truncated trailing section at offset {self.index.payload_end}: "
+                f"expected {size}, got {len(data)}"
+            )
+        return data
+
     def read_block_bytes(self, block: layout.InputBlockDesc) -> bytes:
         if self._stream is None:
             raise RuntimeError("reader is not open")

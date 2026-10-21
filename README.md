@@ -71,7 +71,12 @@ multiple input parents.
   Current refinement zeros/copies opaque tail bytes conservatively enough for
   tested restarts, but module-specific counters may need better policies.
 - PRNG streams are resized and reseeded, not made statistically identical to
-  what an equivalent high-resolution run would have produced.
+  what an equivalent high-resolution run would have produced. A generator whose
+  state is the same on every source rank (`rayt_healpix`, the HEALPix ray
+  rotation) is a stream all ranks must share; it keeps that state on every
+  output rank. Refined files from earlier versions reseeded it per rank, so each
+  rank rotated rays differently and ray tracing crashed once split photons
+  reached ranks two or more blocks away.
 - Large conversions are serial and write one temporary file next to the
   output. Expect high wall time and enough free space for the full output.
 - Face-centered magnetic fields use a simple divergence-preserving refinement

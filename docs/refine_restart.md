@@ -124,6 +124,13 @@ one fixed-size record per rank (`mysize` per rank, but each rank writes
 the state of all its enrolled PRNGs). For each `AthenaRandom`: `uint64
 seed` followed by `uint64 count`.
 
+Some generators are per-rank streams (`feedback`, `ia_runaway`, `perturbation`:
+different seeds on every rank); `rayt_healpix`, which rotates the HEALPix ray
+directions, has the same seed and count on every rank and must stay that way,
+because a photon created on one rank is split on another. `refine-restart`
+therefore keeps any generator that is identical on every source rank and reseeds
+only the per-rank ones.
+
 ### Metadata evolution
 
 The set of `<restart>` fields, particle properties, and even the presence
