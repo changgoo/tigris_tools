@@ -49,30 +49,44 @@ python -m pip install -e ".[figure]"
 
 Current `refine-restart` scope:
 
-- `--refine 2`
-- same meshblock size, or a target meshblock size that divides each refined
-  input block
-- double-precision, Cartesian TIGRESS++ restart files
+- `--refine 2`, or `--refine 1` to change only the meshblock size
+- a target meshblock size that, on each axis, divides the refined input block
+  (split) or is an integer multiple of it (merge: each output block is
+  assembled from a box of input blocks); splitting on one axis while merging
+  on another is rejected
+- double-precision, Cartesian TIGRESS++ restart files of uniform root-level
+  meshblocks
 - hydro, MHD face fields, multigroup CR, passive scalars, complex particles,
   user mesh data, user meshblock data, and PRNG section resizing
+- `--verify` re-reads the output and checks its structure and the mesh-wide
+  totals of every cell-centered array, the particle count and mass, and the
+  additive user MeshBlock data
 
-Not implemented yet: coarsening and arbitrary block repartitioning across
-multiple input parents.
+Not implemented yet: coarsening, and repartitioning where output blocks do
+not align with input block boundaries.
 
 ## TODO and Known Issues
 
 - Implement `--coarsen`.
-- Support output meshblocks larger than one refined input block per axis.
-  Current `--block-size` must divide `refine_factor * input_block_size` in
-  each direction.
+- Support output meshblocks that neither divide nor are a multiple of the
+  refined input block, or that split on one axis and merge on another. Today
+  such conversions need two steps.
+- Merging takes each face shared by two input blocks from the upper block.
+  TIGRESS++ updates the two stored copies separately, so they can differ by
+  round-off (a few 1e-15 of max |B| in production checkpoints); the converter
+  prints a warning with the count and the largest difference, and stops if
+  any difference exceeds `--face-rtol` (default 1e-10).
 - Generalize particle schema detection. Current support covers the TIGRESS++
   complex-particle layouts seen so far, including shear-periodic `ish`.
 - Preserve or deliberately reconstruct user MeshBlock data by semantic type.
-  Current refinement treats the user MeshBlock data as opaque bytes: each
-  parent's bytes go to its first child and the other children are zeroed, so
-  per-block sums (cumulative mass loss, counters, total mass) keep their
-  mesh-wide totals. Non-additive entries such as min/max values are only
-  correct after the code recomputes them.
+  Current splitting treats the user MeshBlock data as opaque bytes: each
+  parent's bytes go to its first child and the other children are zeroed.
+  Merging sums the children's int and real arrays element-wise (it needs the
+  array sizes from `<restart>`). Either way per-block sums (cumulative mass
+  loss, counters, total mass, face-flux integrals) keep their mesh-wide totals.
+  Non-additive entries such as min/max values are only correct after the code
+  recomputes them; a merged min/max that starts from `DBL_MAX` can sum to
+  `inf` until TIGRESS++ overwrites it in the first cycle.
 - PRNG streams are resized and reseeded, not made statistically identical to
   what an equivalent high-resolution run would have produced.
 - Large conversions are serial and write one temporary file next to the
@@ -121,6 +135,19 @@ preserving the original number of blocks/ranks:
 ```sh
 refine-restart INPUT.rst OUT.rst --refine 2 --block-size 64,64,64 -v
 ```
+
+To restart on fewer ranks at the same resolution, merge neighbouring
+meshblocks with `--refine 1`. For example, a `256 x 256 x 2048` mesh of
+4096 `32^3` blocks becomes 1024 `64 x 64 x 32` blocks, each assembled from
+`2 x 2 x 1` input blocks:
+
+```sh
+refine-restart INPUT.rst OUT.rst --refine 1 --block-size 64,64,32 --dry-run -v
+refine-restart INPUT.rst OUT.rst --refine 1 --block-size 64,64,32 --verify -v
+```
+
+For merges the dry run also reads every block's particle count and prints the
+exact output payload and file sizes.
 
 The equivalent module invocation is:
 

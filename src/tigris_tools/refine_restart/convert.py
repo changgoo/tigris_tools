@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -9,11 +10,23 @@ import numpy as np
 
 from . import layout
 from .figure import ComparisonFigure, require_matplotlib
+from .merge import (
+    DEFAULT_FACE_RTOL,
+    SharedFaceCheck,
+    UserDataLayout,
+    child_offsets,
+    merge_cell_centered,
+    merge_face_centered,
+    merge_particles,
+    merge_user_meshblock_data,
+)
 from .param_block import ParameterBlock
 from .reader import RestartReader
 from .refine import refine_cell_centered, refine_face_x1, refine_face_x2, refine_face_x3
+from .totals import RestartTotals, compare_totals
 
 NCR = 4
+SUPPORTED_FACTORS = (1, 2)
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,33 @@ class RestartSchema:
     particle_nreal: int
     user_meshblock_tail_bytes: int
     prng_record_bytes: int
+    user_meshblock_layout: UserDataLayout | None = None
+
+
+@dataclass(frozen=True)
+class BlockPlan:
+    """How refined input blocks map onto output blocks.
+
+    ``mode`` is ``"split"`` when each refined input block is cut into ``counts`` output
+    blocks (``(1, 1, 1)`` keeps the block size) and ``"merge"`` when each output block is
+    assembled from a box of ``counts`` refined input blocks.
+    """
+
+    mode: str
+    counts: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class ConversionPlan:
+    block_plan: BlockPlan
+    in_header: layout.MeshHeader
+    out_header: layout.MeshHeader
+    in_block_size: tuple[int, int, int]
+    out_block_size: tuple[int, int, int]
+    input_payload_bytes: int
+    output_payload_bytes: int | None = None
+    output_file_bytes: int | None = None
+    particles: int | None = None
 
 
 def refine_restart(
@@ -39,15 +79,15 @@ def refine_restart(
     figure_slice: str = "x3:mid",
     verify: bool = False,
     verbose: int = 0,
+    face_rtol: float = DEFAULT_FACE_RTOL,
 ) -> None:
-    if factor != 2:
-        raise NotImplementedError("only --refine 2 is implemented")
+    _check_factor(factor)
     with RestartReader(input_path, verbose=verbose > 0) as reader:
         assert reader.index is not None
         index = reader.index
         schema = infer_schema(reader)
         out_block_size = block_size or schema.block_size
-        chunks_per_parent = _chunks_per_parent(schema.block_size, out_block_size, factor)
+        block_plan = plan_blocks(schema.block_size, out_block_size, factor)
         out_header = _refined_header(index.header, out_block_size, factor)
         out_params = _patched_params(
             index.params,
@@ -55,15 +95,24 @@ def refine_restart(
             out_block_size,
             schema.prng_record_bytes,
         )
-        records = _plan_refined_payloads(
-            reader,
-            schema,
-            out_block_size,
-            chunks_per_parent,
-            out_header,
-            verbose,
-        )
+        if block_plan.mode == "merge":
+            records = _plan_merged_payloads(reader, schema, out_block_size, block_plan, out_header)
+        else:
+            records = _plan_refined_payloads(
+                reader,
+                schema,
+                out_block_size,
+                block_plan.counts,
+                out_header,
+                verbose,
+            )
         out_nbtotal = len(records)
+        if verbose:
+            _log(
+                f"plan mode={block_plan.mode} counts={block_plan.counts} "
+                f"input_blocks={len(index.blocks)} output_blocks={out_nbtotal} "
+                f"output_payload_bytes={sum(size for _, size in records)}"
+            )
         figure = (
             ComparisonFigure(
                 index.header,
@@ -78,6 +127,8 @@ def refine_restart(
         )
         if figure is not None:
             require_matplotlib()
+        totals = RestartTotals()
+        face_check = SharedFaceCheck(face_rtol)
         output_path = Path(output_path)
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
         try:
@@ -88,19 +139,36 @@ def refine_restart(
                 for loc, size in records:
                     out.write(layout.pack_id_record(loc, 1.0, size))
                 payload_offsets = _payload_offsets(out.tell(), records)
-                payload_end = _write_refined_payloads(
-                    reader,
-                    out,
-                    schema,
-                    out_block_size,
-                    chunks_per_parent,
-                    out_header.root_level,
-                    factor,
-                    figure,
-                    verbose,
-                    records,
-                    payload_offsets,
-                )
+                if block_plan.mode == "merge":
+                    payload_end = _write_merged_payloads(
+                        reader,
+                        out,
+                        schema,
+                        block_plan.counts,
+                        factor,
+                        figure,
+                        verbose,
+                        records,
+                        payload_offsets,
+                        totals,
+                        face_check,
+                    )
+                    _report_shared_faces(face_check, verbose)
+                else:
+                    payload_end = _write_refined_payloads(
+                        reader,
+                        out,
+                        schema,
+                        out_block_size,
+                        block_plan.counts,
+                        out_header.root_level,
+                        factor,
+                        figure,
+                        verbose,
+                        records,
+                        payload_offsets,
+                        totals,
+                    )
                 out.seek(payload_end)
                 _write_prng(out, schema, out_nbtotal)
             if verify:
@@ -111,6 +179,7 @@ def refine_restart(
                     records,
                     schema.prng_record_bytes,
                 )
+                _verify_totals(tmp_path, totals, _cell_ratio(index.header, out_header), verbose)
             tmp_path.replace(output_path)
             if figure is not None:
                 figure.save(figure_path)
@@ -120,6 +189,104 @@ def refine_restart(
             except OSError:
                 pass
             raise
+
+
+def plan_blocks(
+    in_block_size: tuple[int, int, int],
+    out_block_size: tuple[int, int, int],
+    factor: int,
+) -> BlockPlan:
+    """Decide whether output blocks split or merge the refined input blocks."""
+    if factor <= 0:
+        raise ValueError("refinement factor must be positive")
+    split = []
+    merge = []
+    for axis, (in_n, out_n) in enumerate(zip(in_block_size, out_block_size), start=1):
+        refined = in_n * factor
+        if refined % out_n == 0:
+            split.append(refined // out_n)
+            merge.append(1)
+        elif out_n % refined == 0:
+            split.append(1)
+            merge.append(out_n // refined)
+        else:
+            raise ValueError(
+                f"output block size {out_n} on axis {axis} neither divides nor is a multiple "
+                f"of the refined input block size {refined}"
+            )
+    if any(n > 1 for n in split) and any(n > 1 for n in merge):
+        raise ValueError(
+            f"output block size {tuple(out_block_size)} would split refined input blocks "
+            f"{tuple(n * factor for n in in_block_size)} on one axis and merge them on another; "
+            "convert in two steps instead"
+        )
+    if any(n > 1 for n in merge):
+        for axis, (in_n, count) in enumerate(zip(in_block_size, merge), start=1):
+            if in_n == 1 and (count > 1 or factor > 1):
+                raise ValueError(
+                    f"cannot merge or refine along collapsed axis {axis} (input block size 1)"
+                )
+        return BlockPlan("merge", tuple(merge))  # type: ignore[arg-type]
+    return BlockPlan("split", tuple(split))  # type: ignore[arg-type]
+
+
+def plan_conversion(
+    input_path: str | Path,
+    factor: int,
+    *,
+    block_size: tuple[int, int, int] | None = None,
+    verbose: int = 0,
+) -> ConversionPlan:
+    """Plan a conversion without writing it (used by ``--dry-run``).
+
+    Merges also read every block's particle count, so the returned plan carries the exact
+    output payload and file sizes.  Splits redistribute particles by position, which needs
+    every payload, so their output sizes are left unknown.
+    """
+    _check_factor(factor)
+    with RestartReader(input_path, verbose=verbose > 0) as reader:
+        assert reader.index is not None
+        index = reader.index
+        in_block_size = _input_block_size(index)
+        out_block_size = block_size or in_block_size
+        block_plan = plan_blocks(in_block_size, out_block_size, factor)
+        out_header = _refined_header(index.header, out_block_size, factor)
+        plan = ConversionPlan(
+            block_plan,
+            index.header,
+            out_header,
+            in_block_size,
+            out_block_size,
+            index.payload_end - index.payload_start,
+        )
+        if block_plan.mode != "merge":
+            return plan
+        schema = infer_schema(reader)
+        npars = _input_particle_counts(reader, schema)
+        records = _plan_merged_payloads(
+            reader, schema, out_block_size, block_plan, out_header, npars=npars
+        )
+        payload_bytes = sum(size for _, size in records)
+        params = _patched_params(index.params, out_header, out_block_size, schema.prng_record_bytes)
+        file_bytes = (
+            len(params.encode("ascii"))
+            + layout.MESH_HEADER_STRUCT.size
+            + len(index.user_mesh_data)
+            + len(records) * layout.ID_LIST_RECORD_STRUCT.size
+            + payload_bytes
+            + len(records) * schema.prng_record_bytes
+        )
+        return ConversionPlan(
+            block_plan,
+            index.header,
+            out_header,
+            in_block_size,
+            out_block_size,
+            plan.input_payload_bytes,
+            payload_bytes,
+            file_bytes,
+            sum(npars.values()),
+        )
 
 
 def infer_schema(reader: RestartReader) -> RestartSchema:
@@ -177,7 +344,27 @@ def infer_schema(reader: RestartReader) -> RestartSchema:
         particle_nreal,
         tail,
         prng_record_bytes,
+        user_meshblock_layout(params, tail),
     )
+
+
+def user_meshblock_layout(params: ParameterBlock, tail_bytes: int) -> UserDataLayout | None:
+    """Return the ``(kind, bytes)`` user MeshBlock arrays, ints first, or ``None`` if unknown."""
+    if tail_bytes == 0:
+        return ()
+    if "restart" not in params.values:
+        return None
+    entries = []
+    for kind, itemsize in (("int", layout.INT_SIZE), ("real", layout.REAL_SIZE)):
+        count = params.get_int("restart", f"n{kind}_user_meshblock_data", 0) or 0
+        for idx in range(count):
+            size = params.get_int("restart", f"{kind}_user_meshblock_data_size_{idx}")
+            if size is None or size < 0 or size % itemsize:
+                return None
+            entries.append((kind, size))
+    if sum(size for _, size in entries) != tail_bytes:
+        return None
+    return tuple(entries)
 
 
 def _plan_refined_payloads(
@@ -189,19 +376,6 @@ def _plan_refined_payloads(
     verbose: int,
 ) -> list[tuple[layout.LogicalLocation, int]]:
     assert reader.index is not None
-    fixed_before, fixed_after = _fixed_payload_sizes(
-        out_block_size,
-        schema.nscalars,
-        schema.ncrg,
-        schema.magnetic_fields,
-        schema.cr_enabled,
-    )
-    fixed_size = fixed_before + fixed_after + schema.user_meshblock_tail_bytes
-    if schema.particle_nreal:
-        fixed_size += 2 * layout.INT_SIZE
-    particle_stride = (
-        schema.particle_nint * layout.INT_SIZE + schema.particle_nreal * layout.REAL_SIZE
-    )
     sizes: dict[layout.LogicalLocation, int] = {}
 
     for parent_index, block in enumerate(reader.index.blocks):
@@ -223,7 +397,7 @@ def _plan_refined_payloads(
                 npar = child_particles[0]
             if loc in sizes:
                 raise ValueError(f"duplicate refined MeshBlock location {loc}")
-            sizes[loc] = fixed_size + npar * particle_stride
+            sizes[loc] = _payload_size(schema, out_block_size, npar)
         if verbose and (parent_index + 1) % 16 == 0:
             print(
                 "refine_restart.convert: "
@@ -266,12 +440,15 @@ def _write_refined_payloads(
     verbose: int,
     records: list[tuple[layout.LogicalLocation, int]],
     payload_offsets: dict[layout.LogicalLocation, int],
+    totals: RestartTotals | None = None,
 ) -> int:
     assert reader.index is not None
     planned_sizes = dict(records)
     written: set[layout.LogicalLocation] = set()
     for parent_index, block in enumerate(reader.index.blocks):
         payload = _parse_payload(reader.read_block_bytes(block), schema)
+        if totals is not None:
+            totals.add_payload(payload, schema.block_size, schema.user_meshblock_layout)
         refined = _refined_payload(payload, factor)
         if figure is not None:
             figure.add_block(block.loc, payload, refined)
@@ -304,6 +481,200 @@ def _write_refined_payloads(
     if written != set(planned_sizes):
         raise ValueError(f"wrote {len(written)} of {len(planned_sizes)} refined payloads")
     return max(payload_offsets[loc] + size for loc, size in records)
+
+
+def _plan_merged_payloads(
+    reader: RestartReader,
+    schema: RestartSchema,
+    out_block_size: tuple[int, int, int],
+    block_plan: BlockPlan,
+    out_header: layout.MeshHeader,
+    *,
+    npars: dict[layout.LogicalLocation, int] | None = None,
+) -> list[tuple[layout.LogicalLocation, int]]:
+    """Plan output blocks that are each assembled from a box of input blocks."""
+    assert reader.index is not None
+    index = reader.index
+    _require_uniform_root_grid(index, schema.block_size)
+    if schema.user_meshblock_tail_bytes and schema.user_meshblock_layout is None:
+        raise ValueError(
+            f"cannot merge {schema.user_meshblock_tail_bytes} bytes of user MeshBlock data per "
+            "block: the <restart> block does not describe the int/real user MeshBlock arrays"
+        )
+    if npars is None:
+        npars = _input_particle_counts(reader, schema)
+    used: set[layout.LogicalLocation] = set()
+    records = []
+    for loc in _uniform_root_locations(out_header, out_block_size):
+        npar = 0
+        for _child, in_loc in _merge_children(loc, block_plan.counts, index.header.root_level):
+            if in_loc not in npars:
+                raise ValueError(f"output MeshBlock {loc} needs missing input MeshBlock {in_loc}")
+            if in_loc in used:
+                raise ValueError(f"input MeshBlock {in_loc} maps onto two output MeshBlocks")
+            used.add(in_loc)
+            npar += npars[in_loc]
+        records.append((loc, _payload_size(schema, out_block_size, npar)))
+    if len(records) != out_header.nbtotal or len(used) != len(index.blocks):
+        raise ValueError(
+            f"merged {len(used)} of {len(index.blocks)} input MeshBlocks into {len(records)} "
+            f"output MeshBlocks; expected {out_header.nbtotal}"
+        )
+    return records
+
+
+def _merge_children(
+    out_loc: layout.LogicalLocation,
+    counts: tuple[int, int, int],
+    in_root_level: int,
+):
+    for child in child_offsets(counts):
+        yield child, layout.LogicalLocation(
+            out_loc.lx1 * counts[0] + child[0],
+            out_loc.lx2 * counts[1] + child[1],
+            out_loc.lx3 * counts[2] + child[2],
+            in_root_level,
+        )
+
+
+def _require_uniform_root_grid(index, block_size: tuple[int, int, int]) -> None:
+    ms = index.header.mesh_size
+    nblocks = (ms.nx1 // block_size[0]) * (ms.nx2 // block_size[1]) * (ms.nx3 // block_size[2])
+    off_root = [block.loc for block in index.blocks if block.loc.level != index.header.root_level]
+    if off_root or len(index.blocks) != nblocks:
+        raise ValueError(
+            "merging MeshBlocks needs a uniform input mesh with every block on the root level; "
+            f"found {len(index.blocks)} blocks for a {nblocks}-block root grid and "
+            f"{len(off_root)} blocks off the root level"
+        )
+
+
+def _input_particle_counts(
+    reader: RestartReader,
+    schema: RestartSchema,
+) -> dict[layout.LogicalLocation, int]:
+    """Read each input block's particle count and check its payload size against the schema."""
+    assert reader.index is not None
+    fixed_before, _ = _fixed_payload_sizes(
+        schema.block_size,
+        schema.nscalars,
+        schema.ncrg,
+        schema.magnetic_fields,
+        schema.cr_enabled,
+    )
+    counts = {}
+    for block in reader.index.blocks:
+        npar = 0
+        if schema.particle_nreal:
+            npar = struct.unpack("<i", reader.read_block_range(block, fixed_before, 4))[0]
+            if npar < 0:
+                raise ValueError(f"input MeshBlock {block.loc} has negative particle count {npar}")
+        expected = _payload_size(schema, schema.block_size, npar)
+        if block.byte_size != expected:
+            raise ValueError(
+                f"input MeshBlock {block.loc} has {block.byte_size} payload bytes; the restart "
+                f"schema expects {expected} for {npar} particles"
+            )
+        counts[block.loc] = npar
+    return counts
+
+
+def _write_merged_payloads(
+    reader: RestartReader,
+    out: BinaryIO,
+    schema: RestartSchema,
+    counts: tuple[int, int, int],
+    factor: int,
+    figure: ComparisonFigure | None,
+    verbose: int,
+    records: list[tuple[layout.LogicalLocation, int]],
+    payload_offsets: dict[layout.LogicalLocation, int],
+    totals: RestartTotals,
+    face_check: SharedFaceCheck,
+) -> int:
+    assert reader.index is not None
+    index = reader.index
+    by_loc = {block.loc: block for block in index.blocks}
+    child_block_size = tuple(n * factor for n in schema.block_size)
+    for out_index, (loc, size) in enumerate(records):
+        children: dict[tuple[int, int, int], dict[str, object]] = {}
+        labels = {}
+        for child, in_loc in _merge_children(loc, counts, index.header.root_level):
+            block = by_loc[in_loc]
+            payload = _parse_payload(reader.read_block_bytes(block), schema)
+            totals.add_payload(payload, schema.block_size, schema.user_meshblock_layout)
+            if factor != 1 or figure is not None:
+                refined = _refined_payload(payload, factor)
+                if figure is not None:
+                    figure.add_block(block.loc, payload, refined)
+                if factor != 1:
+                    payload = _child_payload(
+                        refined,
+                        payload["particles"],
+                        payload["tail"],
+                        child_block_size,
+                        (0, 0, 0),
+                        factor,
+                    )
+            children[child] = payload
+            labels[child] = f"input block ({in_loc.lx1},{in_loc.lx2},{in_loc.lx3})"
+        merged = _merge_payload(children, counts, child_block_size, schema, face_check, labels)
+        data = _pack_payload(merged, schema)
+        if len(data) != size:
+            raise ValueError(f"planned payload size for {loc} was {size}, generated {len(data)}")
+        if out.tell() != payload_offsets[loc]:
+            out.seek(payload_offsets[loc])
+        out.write(data)
+        if verbose and (out_index + 1) % 16 == 0:
+            _log(f"merged outputs={out_index + 1}/{len(records)}")
+    return max(payload_offsets[loc] + size for loc, size in records)
+
+
+def _merge_payload(
+    children: dict[tuple[int, int, int], dict[str, object]],
+    counts: tuple[int, int, int],
+    block_size: tuple[int, int, int],
+    schema: RestartSchema,
+    face_check: SharedFaceCheck | None,
+    labels: dict[tuple[int, int, int], str],
+) -> dict[str, object]:
+    """Assemble one output block from ghost-inclusive child blocks of ``block_size``."""
+
+    def cells(name):
+        return merge_cell_centered(
+            {child: payload[name] for child, payload in children.items()}, counts, block_size
+        )
+
+    merged: dict[str, object] = {"hydro": cells("hydro"), "bx1": None, "bx2": None, "bx3": None}
+    if schema.magnetic_fields:
+        for axis, name in enumerate(("bx1", "bx2", "bx3")):
+            merged[name] = merge_face_centered(
+                {child: payload[name] for child, payload in children.items()},
+                counts,
+                block_size,
+                axis,
+                check=face_check,
+                labels=labels,
+            )
+    ordered = [children[child] for child in child_offsets(counts)]
+    merged["particles"] = (
+        merge_particles([payload["particles"] for payload in ordered])
+        if schema.particle_nreal
+        else None
+    )
+    merged["cr"] = cells("cr") if schema.cr_enabled else None
+    merged["scalars"] = cells("scalars") if schema.nscalars else None
+    merged["tail"] = merge_user_meshblock_data(
+        [payload["tail"] for payload in ordered], schema.user_meshblock_layout
+    )
+    return merged
+
+
+def _report_shared_faces(face_check: SharedFaceCheck, verbose: int) -> None:
+    if face_check.differing:
+        print(f"refine_restart.convert: WARNING: {face_check.summary()}", file=sys.stderr)
+    elif verbose:
+        _log(face_check.summary())
 
 
 def _parse_payload(data: bytes, schema: RestartSchema) -> dict[str, object]:
@@ -344,6 +715,11 @@ def _parse_payload(data: bytes, schema: RestartSchema) -> dict[str, object]:
     if schema.nscalars:
         scalars = _take_real(data, offset, (schema.nscalars, *layout.ghost_cell_shape(bs)))
         offset += scalars.nbytes
+    if offset + schema.user_meshblock_tail_bytes != len(data):
+        raise ValueError(
+            f"MeshBlock payload has {len(data)} bytes; the restart schema accounts for "
+            f"{offset + schema.user_meshblock_tail_bytes}"
+        )
     tail = data[offset : offset + schema.user_meshblock_tail_bytes]
     return {
         "hydro": hydro,
@@ -394,6 +770,7 @@ def _split_refined_payload(
                     schema,
                     out_block_size,
                     child,
+                    factor,
                 ),
             )
         )
@@ -420,33 +797,74 @@ def _pack_child(
     schema: RestartSchema,
     out_block_size: tuple[int, int, int],
     child: tuple[int, int, int],
+    factor: int = 2,
 ) -> bytes:
-    chunks = [
-        _child_cell(refined["hydro"], out_block_size, child).tobytes(order="C"),
-    ]
+    return _pack_payload(
+        _child_payload(refined, particles, tail, out_block_size, child, factor),
+        schema,
+    )
+
+
+def _child_payload(
+    refined: dict[str, object],
+    particles,
+    tail: bytes,
+    block_size: tuple[int, int, int],
+    child: tuple[int, int, int],
+    factor: int,
+) -> dict[str, object]:
+    """Cut one ghost-inclusive child block out of a refined parent."""
+
+    def cell(name):
+        array = refined.get(name)
+        return None if array is None else _child_cell(array, block_size, child, factor)
+
+    def face(name, axis):
+        array = refined.get(name)
+        return None if array is None else _child_face(array, block_size, child, axis, factor)
+
+    return {
+        "hydro": cell("hydro"),
+        "bx1": face("bx1", 2),
+        "bx2": face("bx2", 1),
+        "bx3": face("bx3", 0),
+        "particles": particles,
+        "cr": cell("cr"),
+        "scalars": cell("scalars"),
+        "tail": tail,
+    }
+
+
+def _pack_payload(payload: dict[str, object], schema: RestartSchema) -> bytes:
+    """Serialise a block in the MeshBlock restart order."""
+    chunks = [np.ascontiguousarray(payload["hydro"]).tobytes()]
     if schema.magnetic_fields:
-        chunks.extend(
-            [
-                _child_face(refined["bx1"], out_block_size, child, 2).tobytes(order="C"),
-                _child_face(refined["bx2"], out_block_size, child, 1).tobytes(order="C"),
-                _child_face(refined["bx3"], out_block_size, child, 0).tobytes(order="C"),
-            ]
-        )
+        chunks.extend(np.ascontiguousarray(payload[name]).tobytes() for name in ("bx1", "bx2", "bx3"))
     if schema.particle_nreal:
-        chunks.append(_pack_particles(particles, schema))
+        chunks.append(_pack_particles(payload["particles"], schema))
     if schema.cr_enabled:
-        chunks.append(_child_cell(refined["cr"], out_block_size, child).tobytes(order="C"))
+        chunks.append(np.ascontiguousarray(payload["cr"]).tobytes())
     if schema.nscalars:
-        chunks.append(_child_cell(refined["scalars"], out_block_size, child).tobytes(order="C"))
-    chunks.append(bytes(tail))
+        chunks.append(np.ascontiguousarray(payload["scalars"]).tobytes())
+    chunks.append(bytes(payload["tail"]))
     return b"".join(chunks)
 
 
-def _child_cell(array, block_size: tuple[int, int, int], child: tuple[int, int, int]) -> np.ndarray:
+def _child_start(factor: int, child_index: int, block_n: int) -> int:
+    # The refined parent carries factor * NGHOST ghost cells; children keep NGHOST.
+    return layout.NGHOST * factor - layout.NGHOST + child_index * block_n
+
+
+def _child_cell(
+    array,
+    block_size: tuple[int, int, int],
+    child: tuple[int, int, int],
+    factor: int = 2,
+) -> np.ndarray:
     cx, cy, cz = child
-    sx = layout.NGHOST * 2 - layout.NGHOST + cx * block_size[0]
-    sy = layout.NGHOST * 2 - layout.NGHOST + cy * block_size[1]
-    sz = layout.NGHOST * 2 - layout.NGHOST + cz * block_size[2]
+    sx = _child_start(factor, cx, block_size[0])
+    sy = _child_start(factor, cy, block_size[1])
+    sz = _child_start(factor, cz, block_size[2])
     return array[
         ...,
         sz : sz + block_size[2] + 2 * layout.NGHOST,
@@ -460,11 +878,12 @@ def _child_face(
     block_size: tuple[int, int, int],
     child: tuple[int, int, int],
     distinguished_axis: int,
+    factor: int = 2,
 ) -> np.ndarray:
     cx, cy, cz = child
-    sx = layout.NGHOST * 2 - layout.NGHOST + cx * block_size[0]
-    sy = layout.NGHOST * 2 - layout.NGHOST + cy * block_size[1]
-    sz = layout.NGHOST * 2 - layout.NGHOST + cz * block_size[2]
+    sx = _child_start(factor, cx, block_size[0])
+    sy = _child_start(factor, cy, block_size[1])
+    sz = _child_start(factor, cz, block_size[2])
     lengths = [
         block_size[2] + 2 * layout.NGHOST,
         block_size[1] + 2 * layout.NGHOST,
@@ -645,23 +1064,6 @@ def _refined_header(
     return layout.MeshHeader(nbtotal, root_level, mesh_size, header.time, header.dt, header.ncycle)
 
 
-def _chunks_per_parent(
-    in_block_size: tuple[int, int, int],
-    out_block_size: tuple[int, int, int],
-    factor: int,
-) -> tuple[int, int, int]:
-    chunks = []
-    for in_axis, out_axis in zip(in_block_size, out_block_size):
-        refined = in_axis * factor
-        if refined % out_axis != 0:
-            raise ValueError(
-                f"target block size {out_block_size} does not divide refined parent block "
-                f"{tuple(n * factor for n in in_block_size)}"
-            )
-        chunks.append(refined // out_axis)
-    return tuple(chunks)
-
-
 def _uniform_root_locations(
     header: layout.MeshHeader,
     block_size: tuple[int, int, int],
@@ -769,3 +1171,67 @@ def _prng_parameter_updates(prng_record_bytes: int) -> dict[tuple[str, str], obj
 
 def _prng_seed(rank: int, index: int) -> int:
     return (0x9E3779B97F4A7C15 * (rank + 1) + index) & 0xFFFFFFFFFFFFFFFF
+
+
+def _check_factor(factor: int) -> None:
+    if factor not in SUPPORTED_FACTORS:
+        raise NotImplementedError("only --refine 1 and --refine 2 are implemented")
+
+
+def _log(message: str) -> None:
+    print(f"refine_restart.convert: {message}", flush=True)
+
+
+def _input_block_size(index) -> tuple[int, int, int]:
+    ms = index.header.mesh_size
+    return (
+        index.params.get_int("meshblock", "nx1", ms.nx1) or ms.nx1,
+        index.params.get_int("meshblock", "nx2", ms.nx2) or ms.nx2,
+        index.params.get_int("meshblock", "nx3", ms.nx3) or ms.nx3,
+    )
+
+
+def _payload_size(schema: RestartSchema, block_size: tuple[int, int, int], npar: int) -> int:
+    fixed_before, fixed_after = _fixed_payload_sizes(
+        block_size,
+        schema.nscalars,
+        schema.ncrg,
+        schema.magnetic_fields,
+        schema.cr_enabled,
+    )
+    size = fixed_before + fixed_after + schema.user_meshblock_tail_bytes
+    if schema.particle_nreal:
+        size += 2 * layout.INT_SIZE + npar * (
+            schema.particle_nint * layout.INT_SIZE + schema.particle_nreal * layout.REAL_SIZE
+        )
+    return size
+
+
+def _cell_ratio(in_header: layout.MeshHeader, out_header: layout.MeshHeader) -> float:
+    a = in_header.mesh_size
+    b = out_header.mesh_size
+    return (b.nx1 * b.nx2 * b.nx3) / (a.nx1 * a.nx2 * a.nx3)
+
+
+def _verify_totals(
+    path: Path,
+    expected: RestartTotals,
+    cell_scale: float,
+    verbose: int,
+) -> None:
+    """Re-read every output block and compare mesh-wide totals with the input."""
+    actual = RestartTotals()
+    with RestartReader(path) as reader:
+        assert reader.index is not None
+        schema = infer_schema(reader)
+        for block in reader.index.blocks:
+            payload = _parse_payload(reader.read_block_bytes(block), schema)
+            actual.add_payload(payload, schema.block_size, schema.user_meshblock_layout)
+    problems, worst = compare_totals(expected, actual, cell_scale=cell_scale)
+    if problems:
+        raise ValueError("verified restart totals differ from the input: " + "; ".join(problems))
+    if verbose:
+        _log(
+            f"verify: totals match (particles={actual.npar}, "
+            f"max relative difference {worst:.2e})"
+        )

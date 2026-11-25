@@ -66,6 +66,24 @@ class RestartReader:
         )
         return data
 
+    def read_block_range(self, block: layout.InputBlockDesc, start: int, size: int) -> bytes:
+        """Read ``size`` bytes starting ``start`` bytes into a block payload."""
+        if self._stream is None:
+            raise RuntimeError("reader is not open")
+        if start < 0 or size < 0 or start + size > block.byte_size:
+            raise ValueError(
+                f"range {start}:{start + size} is outside the {block.byte_size}-byte payload "
+                f"of block {block.loc}"
+            )
+        self._stream.seek(block.file_offset + start)
+        data = self._stream.read(size)
+        if len(data) != size:
+            raise EOFError(
+                f"truncated block payload at offset {block.file_offset + start}: "
+                f"expected {size}, got {len(data)}"
+            )
+        return data
+
     def _read_index(self, stream: BinaryIO) -> RestartIndex:
         params = read_parameter_block(stream)
         self._log(f"parameter block bytes={stream.tell()}")

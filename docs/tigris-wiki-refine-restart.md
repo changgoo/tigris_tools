@@ -43,9 +43,10 @@ PYTHONPATH=src python -m tigris_tools.refine_restart --help
 
 Current support:
 
-- uniform `--refine 2`
-- same meshblock size, or a target meshblock size that divides each refined
-  input meshblock
+- uniform `--refine 2`, or `--refine 1` to change only the meshblock size
+- same meshblock size, a target meshblock size that divides each refined
+  input meshblock, or one that is an integer multiple of it on each axis
+  (neighbouring input meshblocks are merged)
 - double-precision Cartesian TIGRESS++ restart files
 - hydro conserved variables
 - MHD face-centered fields
@@ -59,8 +60,8 @@ Not supported yet:
 
 - `--coarsen`
 - non-Cartesian coordinates
-- arbitrary repartitioning where one output meshblock spans multiple input
-  meshblocks
+- repartitioning where output meshblocks do not align with input meshblock
+  boundaries, or that splits on one axis and merges on another
 - fully general particle schemas beyond the TIGRESS++ layouts already tested
 
 ## Basic Usage

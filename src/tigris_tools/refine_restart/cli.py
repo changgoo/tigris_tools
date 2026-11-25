@@ -4,9 +4,9 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
-from .convert import refine_restart
+from .convert import ConversionPlan, plan_conversion, refine_restart
 from .figure import write_restart_comparison_figure
-from .reader import read_restart_index
+from .merge import DEFAULT_FACE_RTOL
 
 
 def _parse_block_size(value: str) -> tuple[int, int, int]:
@@ -22,6 +22,16 @@ def _parse_block_size(value: str) -> tuple[int, int, int]:
     return parsed  # type: ignore[return-value]
 
 
+def _parse_tolerance(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("tolerance must be a number") from exc
+    if not parsed >= 0.0:
+        raise argparse.ArgumentTypeError("tolerance must be non-negative")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="refine_restart",
@@ -30,7 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input", type=Path, help="input .rst file")
     parser.add_argument("output", type=Path, help="output .rst file")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--refine", type=int, metavar="N", help="uniform refinement factor")
+    mode.add_argument(
+        "--refine",
+        type=int,
+        metavar="N",
+        help="uniform refinement factor: 2 refines, 1 only changes the meshblock size",
+    )
     mode.add_argument("--coarsen", type=int, metavar="N", help="uniform coarsening factor")
     mode.add_argument(
         "--figure-only",
@@ -41,10 +56,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--block-size",
         type=_parse_block_size,
         metavar="NX,NY,NZ",
-        help="target meshblock active-cell size; default keeps input size",
+        help=(
+            "target meshblock active-cell size; on each axis it must divide, or be an integer "
+            "multiple of, the refined input block size (default keeps the input size)"
+        ),
     )
     parser.add_argument("--seed", type=int, metavar="U64", help="PRNG top seed override")
-    parser.add_argument("--verify", action="store_true", help="re-read output and verify structure")
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="re-read output and verify structure and mesh-wide totals",
+    )
+    parser.add_argument(
+        "--face-rtol",
+        type=_parse_tolerance,
+        default=DEFAULT_FACE_RTOL,
+        metavar="RTOL",
+        help=(
+            "when merging blocks, largest allowed difference between the two stored copies of a "
+            "shared face, relative to max |B| on that face (default %(default)g)"
+        ),
+    )
     parser.add_argument("--figure", type=Path, metavar="PNG", help="write a quick comparison figure")
     parser.add_argument(
         "--figure-slice",
@@ -72,46 +104,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    factor = args.refine if args.refine is not None else args.coarsen
-    if factor is None or factor <= 0:
-        parser.error("refine/coarsen factor must be positive")
-
-    if args.dry_run:
-        index = read_restart_index(args.input, verbose=args.verbose > 0)
-        out_mesh = (
-            index.header.mesh_size.nx1 * factor,
-            index.header.mesh_size.nx2 * factor,
-            index.header.mesh_size.nx3 * factor,
-        )
-        out_block_size = args.block_size or (
-            index.params.get_int("meshblock", "nx1", index.header.mesh_size.nx1),
-            index.params.get_int("meshblock", "nx2", index.header.mesh_size.nx2),
-            index.params.get_int("meshblock", "nx3", index.header.mesh_size.nx3),
-        )
-        in_block_size = (
-            index.params.get_int("meshblock", "nx1", index.header.mesh_size.nx1),
-            index.params.get_int("meshblock", "nx2", index.header.mesh_size.nx2),
-            index.params.get_int("meshblock", "nx3", index.header.mesh_size.nx3),
-        )
-        for axis, (mesh_n, in_b, out_b) in enumerate(zip(out_mesh, in_block_size, out_block_size), start=1):
-            if mesh_n % out_b != 0:
-                parser.exit(2, f"refine_restart: output mesh nx{axis}={mesh_n} is not divisible by block size {out_b}\n")
-            if (in_b * factor) % out_b != 0:
-                parser.exit(2, f"refine_restart: refined input block axis {axis} size {in_b * factor} is not divisible by output block size {out_b}\n")
-        out_blocks = (out_mesh[0] // out_block_size[0]) * (out_mesh[1] // out_block_size[1]) * (out_mesh[2] // out_block_size[2])
-        print(
-            "dry-run: "
-            f"blocks={len(index.blocks)} "
-            f"output_blocks={out_blocks} "
-            f"mesh=({index.header.mesh_size.nx1},{index.header.mesh_size.nx2},{index.header.mesh_size.nx3}) "
-            f"output_mesh=({out_mesh[0]},{out_mesh[1]},{out_mesh[2]}) "
-            f"output_block_size=({out_block_size[0]},{out_block_size[1]},{out_block_size[2]}) "
-            f"payload_bytes={index.payload_end - index.payload_start}"
-        )
-        return 0
-
     if args.coarsen is not None:
         parser.exit(2, "refine_restart: --coarsen is not implemented yet\n")
+    factor = args.refine
+    if factor is None or factor <= 0:
+        parser.error("refine factor must be positive")
+    if factor not in (1, 2):
+        parser.exit(2, "refine_restart: only --refine 1 and --refine 2 are implemented\n")
+
+    if args.dry_run:
+        try:
+            plan = plan_conversion(
+                args.input,
+                factor,
+                block_size=args.block_size,
+                verbose=args.verbose,
+            )
+        except ValueError as exc:
+            parser.exit(2, f"refine_restart: {exc}\n")
+        print(_format_plan(plan))
+        return 0
+
     refine_restart(
         args.input,
         args.output,
@@ -121,5 +134,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         figure_slice=args.figure_slice,
         verify=args.verify,
         verbose=args.verbose,
+        face_rtol=args.face_rtol,
     )
     return 0
+
+
+def _format_plan(plan: ConversionPlan) -> str:
+    def triple(values) -> str:
+        return "(" + ",".join(str(v) for v in values) + ")"
+
+    ms = plan.in_header.mesh_size
+    out = plan.out_header.mesh_size
+    counts_key = "inputs_per_output" if plan.block_plan.mode == "merge" else "outputs_per_input"
+    lines = [
+        "dry-run: "
+        f"blocks={plan.in_header.nbtotal} "
+        f"output_blocks={plan.out_header.nbtotal} "
+        f"mesh={triple((ms.nx1, ms.nx2, ms.nx3))} "
+        f"output_mesh={triple((out.nx1, out.nx2, out.nx3))} "
+        f"output_block_size={triple(plan.out_block_size)} "
+        f"payload_bytes={plan.input_payload_bytes}",
+        "dry-run: "
+        f"mode={plan.block_plan.mode} "
+        f"{counts_key}={triple(plan.block_plan.counts)} "
+        f"block_size={triple(plan.in_block_size)} "
+        f"root_level={plan.in_header.root_level} "
+        f"output_root_level={plan.out_header.root_level}",
+    ]
+    if plan.output_payload_bytes is not None:
+        lines.append(
+            "dry-run: "
+            f"particles={plan.particles} "
+            f"output_payload_bytes={plan.output_payload_bytes} "
+            f"output_file_bytes={plan.output_file_bytes}"
+        )
+    return "\n".join(lines)

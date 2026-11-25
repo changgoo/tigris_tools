@@ -200,7 +200,79 @@ child of each parent block, and the remaining children receive zeros. In
 TIGRESS++ problem generators these arrays hold per-block running sums that
 history outputs add over all blocks (cumulative boundary mass loss, removed
 particle mass, failure counters, total gas mass), so this keeps their
-mesh-wide totals across refinement.
+mesh-wide totals across refinement. Merging (below) sums them instead.
+
+### Block Merging
+
+`--block-size` may also be an integer multiple of the refined input block on
+each axis. Each output block is then assembled from a box of
+`m1 x m2 x m3` refined input blocks; the typical use is `--refine 1` to run
+the same mesh on fewer ranks (for example `blockfft` gravity, which needs one
+meshblock per rank). A block size that splits on one axis and merges on
+another is rejected; do such conversions in two steps. Merging needs a
+uniform input mesh with every block on the root level. With `--refine 2`
+each input block is first refined and cut back to `NGHOST` ghost cells, then
+merged.
+
+Each payload section of a merged block is assembled as follows:
+
+- **Cell-centered arrays** (hydro conserved variables, CR, passive scalars):
+  the restart arrays include `NGHOST` ghost cells on every active axis. Active
+  cells come from the child that owns them. The merged block's ghost zones
+  come from the children on its outer boundary, per axis: a ghost cell left
+  of the box comes from the child with index 0 on that axis, one right of it
+  from the last child, so edges and corners come from the corner child. The
+  children's ghost cells that point into the box are dropped.
+- **Face-centered B** (`x1f`, `x2f`, `x3f`): along the face normal, each child
+  gives its faces up to and excluding its upper active face. That face is
+  shared with the next child and taken from it. Transverse axes follow the
+  cell rule. Both stored copies of each shared face are compared on the
+  active transverse range. TIGRESS++ updates the two copies separately, so they
+  can differ by round-off: samples of the R16 checkpoint show differences of
+  a few 1e-15 of max |B| on the face (up to 7e-15). Differences within `--face-rtol`
+  (default 1e-10, relative to max |B| on that shared face plane) are reported
+  in one warning with their count and the largest one. A larger difference
+  stops the conversion.
+- **Particles**: the children's tables are concatenated in child order
+  (`x1` fastest) and `idmax` is the largest of the children's values. No
+  per-particle field depends on the block: `pid` is global, the flag bits
+  describe the particle, and the shear-periodic `ish` flag records crossings
+  of the mesh `x1` boundary, which merging does not move.
+- **User MeshBlock data**: the int and real arrays are summed element-wise
+  over the children, using the array sizes in `<restart>` (merging stops if
+  they are missing). Per-block running sums, counters, total masses and
+  face-flux integrals therefore keep their mesh-wide totals. Non-additive
+  entries are not meaningful after a merge. TIGRESS++ recomputes them every
+  cycle before using them; for example a per-block minimum that starts from
+  `DBL_MAX` sums to `inf` until then.
+- **PRNG section**: resized to one record per output block, with the same
+  per-rank reseeding as refinement.
+- **Header, ID list and parameters**: `nbtotal` and `root_level` are
+  recomputed for the new block grid; logical locations are written in the
+  native root-tree order (the same ordering as refinement); every cost is
+  1.0; payload offsets follow the new sizes; and `<mesh>`/`<meshblock>`
+  `nx1/nx2/nx3` and the `<random*>` keys are patched.
+
+For a merge, `--dry-run` reads each block's particle count (a few bytes per
+block), checks every block size against the schema, and prints the exact
+output payload and file sizes.
+
+### Verification
+
+`--verify` re-reads the written file before it replaces the output. It checks
+the header, the `<meshblock>` size, the ID list order and sizes, and the file
+size with the PRNG section. Then it re-reads every payload and compares
+mesh-wide totals with the input:
+
+- the active-cell sum of every cell-centered variable (hydro, CR, scalars),
+  multiplied by the ratio of output to input cells for refinement, to within
+  1e-12 of the sum of absolute values;
+- the particle count (exactly) and total particle mass;
+- the user MeshBlock data totals (ints exactly, finite reals to round-off;
+  `DBL_MAX`-style min/max sentinels are skipped).
+
+Per-block partial sums are added with `math.fsum`, so the comparison does not
+depend on the block order.
 
 ### Mesh Tree and Metadata
 
