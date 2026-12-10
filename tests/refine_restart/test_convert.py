@@ -319,3 +319,72 @@ def _morton_key(loc):
         key |= ((loc.lx2 >> bit) & 1) << (3 * bit + 1)
         key |= ((loc.lx3 >> bit) & 1) << (3 * bit + 2)
     return key
+
+
+def test_factor_one_reblocks_without_changing_any_value(tmp_path):
+    # --refine 1 only changes the MeshBlock size: every child must be a bitwise copy of the
+    # parent's region, ghost cells included (MHD, one CR group, two scalars)
+    params = b"""<mesh>
+nx1 = 8
+nx2 = 8
+nx3 = 8
+<meshblock>
+nx1 = 8
+nx2 = 8
+nx3 = 8
+<configure>
+Magnetic_fields = ON
+Cosmic_Ray_Transport = Multigroups
+Cosmic_Ray_energy_groups = 1
+Number_of_scalars = 2
+<par_end>
+"""
+    region = layout.RegionSize.from_bounds(
+        x1min=-1.0, x2min=-1.0, x3min=-1.0, x1max=1.0, x2max=1.0, x3max=1.0, nx1=8, nx2=8, nx3=8
+    )
+    header = layout.MeshHeader(1, 0, region, 550.0, 6e-5, 7)
+    bs = (8, 8, 8)
+    rng = np.random.default_rng(1)
+    arrays = {
+        "hydro": rng.random(layout.cell_centered_shape(layout.NHYDRO, bs)),
+        "bx1": rng.random(layout.face_shapes(bs)[0]),
+        "bx2": rng.random(layout.face_shapes(bs)[1]),
+        "bx3": rng.random(layout.face_shapes(bs)[2]),
+        "cr": rng.random((1, 4, *layout.ghost_cell_shape(bs))),
+        "scalars": rng.random((2, *layout.ghost_cell_shape(bs))),
+    }
+    payload = b"".join(arrays[k].tobytes() for k in ("hydro", "bx1", "bx2", "bx3", "cr", "scalars"))
+    src = tmp_path / "in.rst"
+    dst = tmp_path / "out.rst"
+    src.write_bytes(
+        params
+        + layout.pack_mesh_header(header)
+        + layout.pack_id_record(layout.LogicalLocation(0, 0, 0, 0), 1.0, len(payload))
+        + payload
+    )
+
+    refine_restart(src, dst, factor=1, block_size=(4, 4, 4), verify=True)
+
+    with RestartReader(dst) as reader:
+        index = reader.index
+        assert index.header.nbtotal == 8
+        assert index.header.time == 550.0
+        ms = index.header.mesh_size
+        assert (ms.nx1, ms.nx2, ms.nx3) == (8, 8, 8)
+        assert index.params.get_int("meshblock", "nx1") == 4
+        schema = infer_schema(reader)
+        assert schema.block_size == (4, 4, 4)
+        n = 4 + 2 * layout.NGHOST
+        for block in index.blocks:
+            loc = block.loc
+            assert loc.level == 1
+            out = _parse_payload(reader.read_block_bytes(block), schema)
+            i, j, k = 4 * loc.lx1, 4 * loc.lx2, 4 * loc.lx3
+            assert np.array_equal(out["hydro"], arrays["hydro"][:, k : k + n, j : j + n, i : i + n])
+            assert np.array_equal(out["cr"], arrays["cr"][..., k : k + n, j : j + n, i : i + n])
+            assert np.array_equal(
+                out["scalars"], arrays["scalars"][:, k : k + n, j : j + n, i : i + n]
+            )
+            assert np.array_equal(out["bx1"], arrays["bx1"][k : k + n, j : j + n, i : i + n + 1])
+            assert np.array_equal(out["bx2"], arrays["bx2"][k : k + n, j : j + n + 1, i : i + n])
+            assert np.array_equal(out["bx3"], arrays["bx3"][k : k + n + 1, j : j + n, i : i + n])

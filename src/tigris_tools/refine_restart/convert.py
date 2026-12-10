@@ -40,8 +40,8 @@ def refine_restart(
     verify: bool = False,
     verbose: int = 0,
 ) -> None:
-    if factor != 2:
-        raise NotImplementedError("only --refine 2 is implemented")
+    if factor not in (1, 2):
+        raise NotImplementedError("only --refine 2 (and 1, a change of block size) is implemented")
     with RestartReader(input_path, verbose=verbose > 0) as reader:
         assert reader.index is not None
         index = reader.index
@@ -392,6 +392,7 @@ def _split_refined_payload(
                     schema,
                     out_block_size,
                     child,
+                    factor,
                 ),
             )
         )
@@ -418,33 +419,42 @@ def _pack_child(
     schema: RestartSchema,
     out_block_size: tuple[int, int, int],
     child: tuple[int, int, int],
+    factor: int = 2,
 ) -> bytes:
     chunks = [
-        _child_cell(refined["hydro"], out_block_size, child).tobytes(order="C"),
+        _child_cell(refined["hydro"], out_block_size, child, factor).tobytes(order="C"),
     ]
     if schema.magnetic_fields:
         chunks.extend(
             [
-                _child_face(refined["bx1"], out_block_size, child, 2).tobytes(order="C"),
-                _child_face(refined["bx2"], out_block_size, child, 1).tobytes(order="C"),
-                _child_face(refined["bx3"], out_block_size, child, 0).tobytes(order="C"),
+                _child_face(refined["bx1"], out_block_size, child, 2, factor).tobytes(order="C"),
+                _child_face(refined["bx2"], out_block_size, child, 1, factor).tobytes(order="C"),
+                _child_face(refined["bx3"], out_block_size, child, 0, factor).tobytes(order="C"),
             ]
         )
     if schema.particle_nreal:
         chunks.append(_pack_particles(particles, schema))
     if schema.cr_enabled:
-        chunks.append(_child_cell(refined["cr"], out_block_size, child).tobytes(order="C"))
+        chunks.append(_child_cell(refined["cr"], out_block_size, child, factor).tobytes(order="C"))
     if schema.nscalars:
-        chunks.append(_child_cell(refined["scalars"], out_block_size, child).tobytes(order="C"))
+        chunks.append(
+            _child_cell(refined["scalars"], out_block_size, child, factor).tobytes(order="C")
+        )
     chunks.append(b"\0" * len(tail))
     return b"".join(chunks)
 
 
-def _child_cell(array, block_size: tuple[int, int, int], child: tuple[int, int, int]) -> np.ndarray:
+def _child_cell(
+    array,
+    block_size: tuple[int, int, int],
+    child: tuple[int, int, int],
+    factor: int = 2,
+) -> np.ndarray:
+    # the refined parent has factor * NGHOST ghost cells; the child keeps NGHOST of them
     cx, cy, cz = child
-    sx = layout.NGHOST * 2 - layout.NGHOST + cx * block_size[0]
-    sy = layout.NGHOST * 2 - layout.NGHOST + cy * block_size[1]
-    sz = layout.NGHOST * 2 - layout.NGHOST + cz * block_size[2]
+    sx = layout.NGHOST * factor - layout.NGHOST + cx * block_size[0]
+    sy = layout.NGHOST * factor - layout.NGHOST + cy * block_size[1]
+    sz = layout.NGHOST * factor - layout.NGHOST + cz * block_size[2]
     return array[
         ...,
         sz : sz + block_size[2] + 2 * layout.NGHOST,
@@ -458,11 +468,12 @@ def _child_face(
     block_size: tuple[int, int, int],
     child: tuple[int, int, int],
     distinguished_axis: int,
+    factor: int = 2,
 ) -> np.ndarray:
     cx, cy, cz = child
-    sx = layout.NGHOST * 2 - layout.NGHOST + cx * block_size[0]
-    sy = layout.NGHOST * 2 - layout.NGHOST + cy * block_size[1]
-    sz = layout.NGHOST * 2 - layout.NGHOST + cz * block_size[2]
+    sx = layout.NGHOST * factor - layout.NGHOST + cx * block_size[0]
+    sy = layout.NGHOST * factor - layout.NGHOST + cy * block_size[1]
+    sz = layout.NGHOST * factor - layout.NGHOST + cz * block_size[2]
     lengths = [
         block_size[2] + 2 * layout.NGHOST,
         block_size[1] + 2 * layout.NGHOST,
