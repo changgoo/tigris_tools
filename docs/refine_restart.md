@@ -222,6 +222,16 @@ for downsampling a high-resolution checkpoint. Coarsening is
 volume-averaging for cell-centered quantities and area-averaging for
 face-centered fields.
 
+Implemented as `--coarsen N` (`refine_restart/coarsen.py`) for uniform meshes.
+Each output block is built from the `N * out_block_size / in_block_size` input
+blocks per axis under it, so memory stays at one output block. The total energy
+is averaged as stored: the kinetic and magnetic energy removed by averaging
+becomes internal energy, as in Athena++'s AMR restriction. Ghost cells are an
+edge extension of the coarse active cells; `Mesh::Initialize` exchanges the
+hydro, field, scalar and CR boundaries (and applies the physical boundaries)
+at a restart too, so they never reach the solver. The ID table is written after
+the payloads, once the particle counts per block are known.
+
 ## Design Considerations
 
 ### Memory

@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
+from .coarsen import coarsen_restart, coarsened_header, input_blocks_per_output
 from .convert import refine_restart
 from .figure import write_restart_comparison_figure
 from .reader import read_restart_index
@@ -76,6 +77,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if factor is None or factor <= 0:
         parser.error("refine/coarsen factor must be positive")
 
+    if args.dry_run and args.coarsen is not None:
+        index = read_restart_index(args.input, verbose=args.verbose > 0)
+        in_block_size = tuple(
+            index.params.get_int("meshblock", f"nx{a}", n)
+            for a, n in zip((1, 2, 3), (index.header.mesh_size.nx1,
+                                        index.header.mesh_size.nx2,
+                                        index.header.mesh_size.nx3))
+        )
+        out_block_size = args.block_size or in_block_size
+        try:
+            span = input_blocks_per_output(in_block_size, out_block_size, factor)
+            out_header = coarsened_header(index.header, out_block_size, factor)
+        except ValueError as exc:
+            parser.exit(2, f"refine_restart: {exc}\n")
+        ms = out_header.mesh_size
+        print(
+            "dry-run: "
+            f"blocks={len(index.blocks)} output_blocks={out_header.nbtotal} "
+            f"inputs_per_output={span} "
+            f"output_mesh=({ms.nx1},{ms.nx2},{ms.nx3}) "
+            f"output_block_size=({out_block_size[0]},{out_block_size[1]},{out_block_size[2]}) "
+            f"root_level={out_header.root_level}"
+        )
+        return 0
+
     if args.dry_run:
         index = read_restart_index(args.input, verbose=args.verbose > 0)
         out_mesh = (
@@ -111,7 +137,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.coarsen is not None:
-        parser.exit(2, "refine_restart: --coarsen is not implemented yet\n")
+        if args.figure is not None:
+            parser.error("--figure is not supported with --coarsen")
+        coarsen_restart(
+            args.input,
+            args.output,
+            factor=factor,
+            block_size=args.block_size,
+            verify=args.verify,
+            verbose=args.verbose,
+        )
+        return 0
     refine_restart(
         args.input,
         args.output,

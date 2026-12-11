@@ -49,19 +49,23 @@ python -m pip install -e ".[figure]"
 
 Current `refine-restart` scope:
 
-- `--refine 2`
+- `--refine 2` (and `--refine 1`, a change of meshblock size only)
 - same meshblock size, or a target meshblock size that divides each refined
   input block
+- `--coarsen N` (any integer N >= 2) of a uniform mesh: each output block covers
+  a whole number of input blocks (`N * output_block_size` a multiple of the
+  input block size); volume averages of the conserved variables, area averages
+  of the face fields (div B stays zero), ghost cells edge-extended (Athena++
+  refills them at the restart), particles moved to the block that contains them
 - double-precision, Cartesian TIGRESS++ restart files
 - hydro, MHD face fields, multigroup CR, passive scalars, complex particles,
   user mesh data, user meshblock data, and PRNG section resizing
 
-Not implemented yet: coarsening and arbitrary block repartitioning across
-multiple input parents.
+Not implemented yet: coarsening of refined (AMR) meshes and arbitrary block
+repartitioning across multiple input parents when refining.
 
 ## TODO and Known Issues
 
-- Implement `--coarsen`.
 - Support output meshblocks larger than one refined input block per axis.
   Current `--block-size` must divide `refine_factor * input_block_size` in
   each direction.
